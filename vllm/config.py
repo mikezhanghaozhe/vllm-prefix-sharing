@@ -2503,6 +2503,48 @@ class ObservabilityConfig:
                 f"installed. Original error:\n{otel_import_error_traceback}")
 
 
+@dataclass
+class SimulatorConfig:
+    """Configuration for the trace-driven simulator that replaces model
+    execution (see vllm/simulator.py)."""
+
+    # JSONL trace with the prompts and responses to replay. If None, every
+    # request gets `default_output_len` filler tokens.
+    trace_path: Optional[str] = None
+
+    # Simulated GPU memory reserved for the KV cache, in GiB. Ignored if
+    # --num-gpu-blocks-override is set.
+    kv_cache_memory_gb: float = 8.0
+
+    # Number of generated tokens for requests that are not in the trace.
+    default_output_len: int = 128
+
+    # Simulated step latency (seconds):
+    # step_time + prefill_time_per_token * uncached_prefill_tokens
+    #           + decode_time_per_seq * decode_seqs
+    step_time: float = 0.0
+    prefill_time_per_token: float = 0.0
+    decode_time_per_seq: float = 0.0
+
+    def compute_hash(self) -> str:
+        """
+        WARNING: Whenever a new field is added to this config,
+        ensure that it is included in the factors list if
+        it affects the computation graph.
+
+        Provide a hash that uniquely identifies all the configs
+        that affect the structure of the computation
+        graph from input ids/embeddings to the final hidden states,
+        excluding anything before input ids/embeddings and after
+        the final hidden states.
+        """
+        # no factors to consider.
+        # the simulator does not run a computation graph.
+        factors: List[Any] = []
+        hash_str = hashlib.md5(str(factors).encode()).hexdigest()
+        return hash_str
+
+
 class KVTransferConfig(BaseModel):
     """Configuration for distributed KV cache transfer."""
 
@@ -2978,6 +3020,8 @@ class VllmConfig:
                                                   init=True)  # type: ignore
     kv_transfer_config: KVTransferConfig = field(default=None,
                                                  init=True)  # type: ignore
+    # If set, model execution is replaced by the trace-driven simulator.
+    simulator_config: Optional[SimulatorConfig] = None
     instance_id: str = ""
 
     def compute_hash(self) -> str:

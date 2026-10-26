@@ -1,5 +1,7 @@
+import os
+
 from .interface import _Backend  # noqa: F401
-from .interface import CpuArchEnum, Platform, PlatformEnum, UnspecifiedPlatform
+from .interface import CpuArchEnum, Platform, PlatformEnum
 
 current_platform: Platform
 
@@ -91,7 +93,13 @@ try:
 except Exception:
     pass
 
-if is_tpu:
+# Set VLLM_SIMULATOR=1 to use the simulator even when an accelerator exists.
+is_simulator = os.environ.get("VLLM_SIMULATOR", "0") == "1"
+
+if is_simulator:
+    from .simulator import SimulatorPlatform
+    current_platform = SimulatorPlatform()
+elif is_tpu:
     # people might install pytorch built with cuda but run on tpu
     # so we need to check tpu first
     from .tpu import TpuPlatform
@@ -118,6 +126,9 @@ elif is_openvino:
     from .openvino import OpenVinoPlatform
     current_platform = OpenVinoPlatform()
 else:
-    current_platform = UnspecifiedPlatform()
+    # No accelerator found (e.g. a laptop): fall back to the simulator so the
+    # engine can still run without a GPU.
+    from .simulator import SimulatorPlatform
+    current_platform = SimulatorPlatform()
 
 __all__ = ['Platform', 'PlatformEnum', 'current_platform', 'CpuArchEnum']

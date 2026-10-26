@@ -13,8 +13,8 @@ from vllm.config import (CacheConfig, CompilationConfig, ConfigFormat,
                          KVTransferConfig, LoadConfig, LoadFormat, LoRAConfig,
                          ModelConfig, ObservabilityConfig, ParallelConfig,
                          PoolerConfig, PromptAdapterConfig, SchedulerConfig,
-                         SpeculativeConfig, TaskOption, TokenizerPoolConfig,
-                         VllmConfig)
+                         SimulatorConfig, SpeculativeConfig, TaskOption,
+                         TokenizerPoolConfig, VllmConfig)
 from vllm.executor.executor_base import ExecutorBase
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS
@@ -198,6 +198,15 @@ class EngineArgs:
     kv_transfer_config: Optional[KVTransferConfig] = None
 
     generation_config: Optional[str] = None
+
+    # Trace-driven simulator (replaces model execution).
+    simulator: bool = False
+    simulator_trace: Optional[str] = None
+    simulator_kv_cache_memory_gb: float = 8.0
+    simulator_default_output_len: int = 128
+    simulator_step_time: float = 0.0
+    simulator_prefill_time_per_token: float = 0.0
+    simulator_decode_time_per_seq: float = 0.0
 
     def __post_init__(self):
         if not self.tokenizer:
@@ -956,6 +965,43 @@ class EngineArgs:
             "loaded from model. If set to a folder path, the generation config "
             "will be loaded from the specified folder path.")
 
+        parser.add_argument(
+            '--simulator',
+            action='store_true',
+            help='Replace model execution with the trace-driven simulator. '
+            'Always on when no accelerator is found or VLLM_SIMULATOR=1.')
+        parser.add_argument(
+            '--simulator-trace',
+            type=nullable_str,
+            default=EngineArgs.simulator_trace,
+            help='JSONL trace of prompts and responses for the simulator to '
+            'replay. Implies --simulator.')
+        parser.add_argument(
+            '--simulator-kv-cache-memory-gb',
+            type=float,
+            default=EngineArgs.simulator_kv_cache_memory_gb,
+            help='Simulated GPU memory (GiB) for the KV cache. Ignored if '
+            '--num-gpu-blocks-override is set.')
+        parser.add_argument(
+            '--simulator-default-output-len',
+            type=int,
+            default=EngineArgs.simulator_default_output_len,
+            help='Number of generated tokens for requests not in the trace.')
+        parser.add_argument('--simulator-step-time',
+                            type=float,
+                            default=EngineArgs.simulator_step_time,
+                            help='Simulated fixed time (s) per engine step.')
+        parser.add_argument(
+            '--simulator-prefill-time-per-token',
+            type=float,
+            default=EngineArgs.simulator_prefill_time_per_token,
+            help='Simulated time (s) per uncached prefill token.')
+        parser.add_argument(
+            '--simulator-decode-time-per-seq',
+            type=float,
+            default=EngineArgs.simulator_decode_time_per_seq,
+            help='Simulated time (s) per decoding sequence per step.')
+
         return parser
 
     @classmethod
@@ -1235,6 +1281,18 @@ class EngineArgs:
             or "all" in detailed_trace_modules,
         )
 
+        simulator_config = None
+        if (self.simulator or self.simulator_trace is not None
+                or current_platform.device_name == "simulator"):
+            simulator_config = SimulatorConfig(
+                trace_path=self.simulator_trace,
+                kv_cache_memory_gb=self.simulator_kv_cache_memory_gb,
+                default_output_len=self.simulator_default_output_len,
+                step_time=self.simulator_step_time,
+                prefill_time_per_token=self.simulator_prefill_time_per_token,
+                decode_time_per_seq=self.simulator_decode_time_per_seq,
+            )
+
         config = VllmConfig(
             model_config=model_config,
             cache_config=cache_config,
@@ -1249,6 +1307,7 @@ class EngineArgs:
             prompt_adapter_config=prompt_adapter_config,
             compilation_config=self.compilation_config,
             kv_transfer_config=self.kv_transfer_config,
+            simulator_config=simulator_config,
         )
 
         if envs.VLLM_USE_V1:
