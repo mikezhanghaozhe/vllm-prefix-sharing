@@ -207,6 +207,8 @@ class EngineArgs:
     simulator_step_time: float = 0.0
     simulator_prefill_time_per_token: float = 0.0
     simulator_decode_time_per_seq: float = 0.0
+    simulator_eviction_policy: str = "lru"
+    simulator_stats_path: Optional[str] = None
 
     def __post_init__(self):
         if not self.tokenizer:
@@ -1001,6 +1003,18 @@ class EngineArgs:
             type=float,
             default=EngineArgs.simulator_decode_time_per_seq,
             help='Simulated time (s) per decoding sequence per step.')
+        parser.add_argument(
+            '--simulator-eviction-policy',
+            type=str,
+            default=EngineArgs.simulator_eviction_policy,
+            choices=['lru', 'lfu', 'fifo'],
+            help='Eviction policy of the prefix cache (needs '
+            '--enable-prefix-caching).')
+        parser.add_argument(
+            '--simulator-stats-path',
+            type=nullable_str,
+            default=EngineArgs.simulator_stats_path,
+            help='Write prefix sharing statistics (JSONL) to this file.')
 
         return parser
 
@@ -1291,6 +1305,8 @@ class EngineArgs:
                 step_time=self.simulator_step_time,
                 prefill_time_per_token=self.simulator_prefill_time_per_token,
                 decode_time_per_seq=self.simulator_decode_time_per_seq,
+                eviction_policy=self.simulator_eviction_policy,
+                stats_path=self.simulator_stats_path,
             )
 
         config = VllmConfig(

@@ -2526,6 +2526,13 @@ class SimulatorConfig:
     prefill_time_per_token: float = 0.0
     decode_time_per_seq: float = 0.0
 
+    # Eviction policy of the prefix cache: "lru" (default), "lfu" or "fifo".
+    eviction_policy: str = "lru"
+
+    # If set, prefix-sharing statistics are written to this JSONL file
+    # (see vllm/prefix_tracker.py).
+    stats_path: Optional[str] = None
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,

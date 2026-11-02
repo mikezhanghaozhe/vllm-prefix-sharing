@@ -37,8 +37,30 @@ class SimulatorExecutor(ExecutorAsyncBase):
             tokenizer_mode=self.model_config.tokenizer_mode,
             trust_remote_code=self.model_config.trust_remote_code,
             revision=self.model_config.tokenizer_revision)
-        self.simulator = Simulator(self.vllm_config.simulator_config,
-                                   tokenizer, self.cache_config.block_size)
+        sim_config = self.vllm_config.simulator_config
+        self.simulator = Simulator(sim_config, tokenizer,
+                                   self.cache_config.block_size)
+
+        # --- M2: prefix sharing measurement and eviction policy -----------
+        # LLMEngine builds the executor before the schedulers (and so before
+        # the block allocators), which is what makes installing the evictors
+        # here work.
+        self.tracker = None
+        stats_path = getattr(sim_config, "stats_path", None)
+        policy = getattr(sim_config, "eviction_policy", "lru")
+        caching = bool(self.cache_config.enable_prefix_caching)
+        if stats_path:
+            from vllm.prefix_tracker import PrefixCacheTracker
+            self.tracker = PrefixCacheTracker(
+                block_size=self.cache_config.block_size,
+                path=stats_path,
+                track_blocks=caching)
+        if caching and (self.tracker is not None or policy != "lru"):
+            from vllm.core import sim_evictors
+            sim_evictors.install(policy, self.tracker)
+        elif policy != "lru":
+            logger.warning("--simulator-eviction-policy=%s has no effect "
+                           "without --enable-prefix-caching.", policy)
 
     def determine_num_available_blocks(self) -> Tuple[int, int]:
         """Size the KV cache from the simulated memory instead of profiling a
@@ -58,6 +80,18 @@ class SimulatorExecutor(ExecutorAsyncBase):
         logger.info("Simulated KV cache: # GPU blocks: %d, # CPU blocks: %d",
                     num_gpu_blocks, num_cpu_blocks)
 
+    def _track_prompt(self, metadata, num_hit_blocks: int,
+                      now: float) -> None:
+        # Match the trace entry now (idempotent) so that the request can be
+        # attributed to its conversation / turn.
+        first = next(iter(metadata.seq_data.values()))
+        self.simulator.get_response(metadata.request_id,
+                                    first.get_prompt_token_ids())
+        self.tracker.on_prompt_step(metadata.request_id,
+                                    self.simulator.get_meta(
+                                        metadata.request_id),
+                                    metadata.seq_data, num_hit_blocks, now)
+
     def _simulate_step(
             self, execute_model_req: ExecuteModelRequest) -> SamplerOutput:
         # A real model runner processes the previous step's outputs while
@@ -66,17 +100,30 @@ class SimulatorExecutor(ExecutorAsyncBase):
             execute_model_req.async_callback()
 
         self.simulator.free_requests(execute_model_req.finished_requests_ids)
+        tracker = self.tracker
+        if tracker is not None:
+            tracker.free_requests(execute_model_req.finished_requests_ids)
+        now = time.time()
 
         outputs: List[CompletionSequenceGroupOutput] = []
         for metadata in execute_model_req.seq_group_metadata_list:
             # Record prefix cache hits the way ModelRunner does
             # (_compute_for_prefix_cache_hit), so RequestOutput reports them.
+            num_hit_blocks = 0
             if (metadata.is_prompt and metadata.computed_block_nums
                     and self.model_config.get_sliding_window() is None):
-                num_cached_tokens = (len(metadata.computed_block_nums) *
+                num_hit_blocks = len(metadata.computed_block_nums)
+                num_cached_tokens = (num_hit_blocks *
                                      self.cache_config.block_size)
                 for seq_data in metadata.seq_data.values():
                     seq_data.update_num_cached_tokens(num_cached_tokens)
+            if tracker is not None:
+                if metadata.is_prompt:
+                    self._track_prompt(metadata, num_hit_blocks, now)
+                else:
+                    for seq_id, seq_data in metadata.seq_data.items():
+                        tracker.on_decode_step(metadata.request_id, seq_id,
+                                               seq_data, now)
 
             samples: List[SequenceOutput] = []
             # Intermediate prefill chunks do not sample a token.

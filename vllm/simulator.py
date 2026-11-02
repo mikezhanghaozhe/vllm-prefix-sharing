@@ -12,6 +12,10 @@ Trace format: one JSON object per line, with one of these prompt fields
 "prompt" entries match requests to /v1/completions, "messages" entries match
 requests to /v1/chat/completions (the chat template is applied the same way
 the server applies it).
+
+M2: entries may also carry "conv_id" and "turn". They are remembered with the
+response (see get_meta) so the prefix tracker can attribute every request and
+every block hit to a conversation.
 """
 import json
 import time
@@ -24,6 +28,13 @@ from vllm.sequence import ExecuteModelRequest
 from vllm.transformers_utils.tokenizer import AnyTokenizer
 
 logger = init_logger(__name__)
+
+_META_KEYS = ("conv_id", "turn")
+
+
+class _Response(list):
+    """A list of token ids that also carries the trace entry's metadata."""
+    meta: Optional[dict] = None
 
 
 class Simulator:
@@ -47,6 +58,8 @@ class Simulator:
         self._by_text: Dict[str, Deque[List[int]]] = {}
         # request_id -> response token ids assigned to that request.
         self._responses: Dict[str, List[int]] = {}
+        # request_id -> metadata (conv_id, turn) of the matched trace entry.
+        self._meta: Dict[str, dict] = {}
 
         self.num_trace_entries = 0
         self.num_matched = 0
@@ -70,10 +83,12 @@ class Simulator:
 
     def add_trace_entry(self, entry: dict) -> None:
         if "response_token_ids" in entry:
-            response = list(entry["response_token_ids"])
+            tokens = list(entry["response_token_ids"])
         else:
-            response = self.tokenizer.encode(entry["response"],
-                                             add_special_tokens=False)
+            tokens = self.tokenizer.encode(entry["response"],
+                                           add_special_tokens=False)
+        response = _Response(tokens)
+        response.meta = {k: entry[k] for k in _META_KEYS if k in entry}
 
         prompt_variants: List[List[int]] = []
         if "prompt_token_ids" in entry:
@@ -137,12 +152,17 @@ class Simulator:
                         "Simulator: request %s is not in the trace, "
                         "generating %d filler tokens.", request_id,
                         self.config.default_output_len)
-                response = ([self.filler_token_id] *
-                            self.config.default_output_len)
+                response = _Response([self.filler_token_id] *
+                                     self.config.default_output_len)
             else:
                 self.num_matched += 1
             self._responses[request_id] = response
+            self._meta[request_id] = getattr(response, "meta", None) or {}
         return response
+
+    def get_meta(self, request_id: str) -> dict:
+        """Trace metadata (conv_id, turn) of the entry matched to a request."""
+        return self._meta.get(request_id, {})
 
     def next_token(self, request_id: str, prompt_token_ids: List[int],
                    num_output_tokens: int) -> int:
@@ -156,6 +176,7 @@ class Simulator:
     def free_requests(self, request_ids: List[str]) -> None:
         for request_id in request_ids:
             self._responses.pop(request_id, None)
+            self._meta.pop(request_id, None)
 
     # -------------------------------------------------------------- latency
 
