@@ -1,6 +1,22 @@
+"""Trace-driven executor with optional Milestone 2 cache measurements.
+
+Request measurements: VLLM_M2_METRICS_PATH=/path/to/requests.jsonl
+Block reuse events:   VLLM_M2_BLOCK_METRICS_PATH=/path/to/blocks.jsonl
+
+The block key identifies the *logical token prefix*, not a physical GPU slot:
+physical slots can be recycled after eviction. One block hit is recorded per
+reused full prefix block when a request first reaches prefill. A reuse gap is
+the elapsed wall-clock time between consecutive observed hits on that block;
+the first hit has no such gap because block creation is not instrumented.
+"""
+
 import asyncio
+import hashlib
+import json
+import os
+import struct
 import time
-from typing import List, Set, Tuple
+from typing import Dict, List, Set, Tuple
 
 from vllm.executor.executor_base import ExecutorAsyncBase
 from vllm.logger import init_logger
@@ -18,9 +34,7 @@ logger = init_logger(__name__)
 
 
 class SimulatorExecutor(ExecutorAsyncBase):
-    """Executor that skips model execution and returns tokens from the
-    Simulator. Everything above the executor (scheduler, block manager,
-    prefix caching, output processing) runs as it would on a GPU."""
+    """Run the real scheduler/cache manager but replay model tokens from a trace."""
 
     uses_ray: bool = False
 
@@ -40,17 +54,21 @@ class SimulatorExecutor(ExecutorAsyncBase):
         self.simulator = Simulator(self.vllm_config.simulator_config,
                                    tokenizer, self.cache_config.block_size)
 
+        # Request and block statistics are in-memory only; output files are
+        # appended to, so use separate, initially empty files for each run.
+        self._m2_seen_requests: Set[str] = set()
+        self._m2_last_block_hit: Dict[str, float] = {}
+        self._m2_block_hit_count: Dict[str, int] = {}
+
     def determine_num_available_blocks(self) -> Tuple[int, int]:
-        """Size the KV cache from the simulated memory instead of profiling a
-        GPU."""
+        """Size the simulated KV cache without profiling a real GPU."""
         block_bytes = CacheEngine.get_cache_block_size(self.cache_config,
                                                        self.model_config,
                                                        self.parallel_config)
         kv_cache_bytes = (self.vllm_config.simulator_config.kv_cache_memory_gb
                           * GiB_bytes)
         num_gpu_blocks = int(kv_cache_bytes // block_bytes)
-        num_cpu_blocks = int(self.cache_config.swap_space_bytes //
-                             block_bytes)
+        num_cpu_blocks = int(self.cache_config.swap_space_bytes // block_bytes)
         return num_gpu_blocks, num_cpu_blocks
 
     def initialize_cache(self, num_gpu_blocks: int,
@@ -58,10 +76,87 @@ class SimulatorExecutor(ExecutorAsyncBase):
         logger.info("Simulated KV cache: # GPU blocks: %d, # CPU blocks: %d",
                     num_gpu_blocks, num_cpu_blocks)
 
+    def _record_m2_metrics(self, metadata) -> None:
+        """Record request reuse and one event per cached full prefix block."""
+        if not metadata.is_prompt:
+            return
+        request_id = metadata.request_id
+        if request_id in self._m2_seen_requests:
+            return
+        self._m2_seen_requests.add(request_id)
+
+        request_path = os.environ.get("VLLM_M2_METRICS_PATH")
+        block_path = os.environ.get("VLLM_M2_BLOCK_METRICS_PATH")
+        if not request_path and not block_path:
+            return
+
+        seq_data = next(iter(metadata.seq_data.values()))
+        prompt_tokens = seq_data.get_prompt_len()
+        block_size = self.cache_config.block_size
+        computed_blocks = metadata.computed_block_nums or []
+        cached_tokens = min(prompt_tokens, len(computed_blocks) * block_size)
+
+        if request_path:
+            request_record = {
+                "request_id": request_id,
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "cached_fraction": (cached_tokens / prompt_tokens
+                                    if prompt_tokens else 0.0),
+            }
+            with open(request_path, "a", encoding="utf-8") as file:
+                file.write(json.dumps(request_record) + "\n")
+
+        if not block_path or not computed_blocks:
+            return
+
+        # computed_block_nums lists physical IDs for a contiguous cached
+        # prefix, in prompt order. The corresponding *logical* cache key is a
+        # deterministic digest of all token IDs from the start to this block.
+        # Hashing the entire prefix, not just block-local tokens, matters:
+        # attention KV values depend on the tokens preceding the block.
+        prompt_token_ids = seq_data.get_prompt_token_ids()
+        num_full_cached_blocks = min(len(computed_blocks),
+                                     len(prompt_token_ids) // block_size)
+        prefix_digest = hashlib.blake2b(digest_size=16,
+                                       person=b"vllm-m2-cache")
+        wall_time = time.time()
+        monotonic_time = time.monotonic()
+        records = []
+
+        for block_index in range(num_full_cached_blocks):
+            start = block_index * block_size
+            end = start + block_size
+            for token_id in prompt_token_ids[start:end]:
+                prefix_digest.update(struct.pack("<q", int(token_id)))
+
+            logical_key = prefix_digest.hexdigest()
+            previous_hit = self._m2_last_block_hit.get(logical_key)
+            reuse_gap_s = (None if previous_hit is None else
+                           max(0.0, monotonic_time - previous_hit))
+
+            self._m2_last_block_hit[logical_key] = monotonic_time
+            hit_count = self._m2_block_hit_count.get(logical_key, 0) + 1
+            self._m2_block_hit_count[logical_key] = hit_count
+
+            records.append({
+                "request_id": request_id,
+                "block_key": logical_key,
+                "block_index": block_index,
+                "physical_block_id": int(computed_blocks[block_index]),
+                "block_size": block_size,
+                "timestamp_s": wall_time,
+                "hit_count": hit_count,
+                "reuse_gap_s": reuse_gap_s,
+            })
+
+        with open(block_path, "a", encoding="utf-8") as file:
+            for record in records:
+                file.write(json.dumps(record) + "\n")
+
     def _simulate_step(
             self, execute_model_req: ExecuteModelRequest) -> SamplerOutput:
-        # A real model runner processes the previous step's outputs while
-        # the GPU is busy; do it at the same point in the step.
+        # Match the real runner's async callback processing point.
         if execute_model_req.async_callback is not None:
             execute_model_req.async_callback()
 
@@ -69,8 +164,9 @@ class SimulatorExecutor(ExecutorAsyncBase):
 
         outputs: List[CompletionSequenceGroupOutput] = []
         for metadata in execute_model_req.seq_group_metadata_list:
-            # Record prefix cache hits the way ModelRunner does
-            # (_compute_for_prefix_cache_hit), so RequestOutput reports them.
+            self._record_m2_metrics(metadata)
+
+            # Preserve vLLM's cached-token accounting for RequestOutput.
             if (metadata.is_prompt and metadata.computed_block_nums
                     and self.model_config.get_sliding_window() is None):
                 num_cached_tokens = (len(metadata.computed_block_nums) *
@@ -127,11 +223,11 @@ class SimulatorExecutor(ExecutorAsyncBase):
         raise NotImplementedError(
             "Prompt adapters are not supported by the simulator.")
 
-    def remove_prompt_adapter(self, prompt_adapter_id: int) -> bool:
+    def remove_prompt_adapter(self, lora_id: int) -> bool:
         raise NotImplementedError(
             "Prompt adapters are not supported by the simulator.")
 
-    def pin_prompt_adapter(self, prompt_adapter_id: int) -> bool:
+    def pin_prompt_adapter(self, lora_id: int) -> bool:
         raise NotImplementedError(
             "Prompt adapters are not supported by the simulator.")
 

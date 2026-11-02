@@ -9,6 +9,8 @@ class EvictionPolicy(enum.Enum):
        Evictor subclass.
     """
     LRU = enum.auto()
+    FIFO = enum.auto()  # M2_EVICTION_POLICIES
+    LFU = enum.auto()
 
 
 class Evictor(ABC):
@@ -45,6 +47,14 @@ class Evictor(ABC):
     @abstractmethod
     def remove(self, block_id: int):
         """Remove a given block id from the cache."""
+        pass
+
+    # Optional instrumentation hooks for alternative policies.
+    # LRU intentionally ignores both and retains original behavior.
+    def record_admission(self, content_hash: int) -> None:
+        pass
+
+    def record_hit(self, content_hash: int) -> None:
         pass
 
     @property
@@ -147,8 +157,121 @@ class LRUEvictor(Evictor):
         return len(self.free_table)
 
 
+
+class FIFOEvictor(Evictor):
+    """Evict oldest admitted cached content among currently free blocks.
+
+    Admission is when the cached content is first produced, not when its last
+    request releases it; a cache hit never refreshes admission order.
+    """
+
+    def __init__(self):
+        self.free_table: Dict[int, BlockMetaData] = {}
+        self._admission_order: Dict[int, int] = {}
+        self._next_order = 0
+
+    def __contains__(self, block_id: int) -> bool:
+        return block_id in self.free_table
+
+    def record_admission(self, content_hash: int) -> None:
+        if content_hash not in self._admission_order:
+            self._admission_order[content_hash] = self._next_order
+            self._next_order += 1
+
+    def evict(self) -> Tuple[int, int]:
+        if not self.free_table:
+            raise ValueError("No usable cache memory left")
+        block_id, meta = min(
+            self.free_table.items(),
+            key=lambda item: (
+                self._admission_order[item[1].content_hash],
+                -item[1].num_hashed_tokens,
+                item[0],
+            ),
+        )
+        self.free_table.pop(block_id)
+        self._admission_order.pop(meta.content_hash, None)
+        return block_id, meta.content_hash
+
+    def add(self, block_id: int, content_hash: int, num_hashed_tokens: int,
+            last_accessed: float):
+        self.record_admission(content_hash)
+        self.free_table[block_id] = BlockMetaData(
+            content_hash, num_hashed_tokens, last_accessed)
+
+    def update(self, block_id: int, last_accessed: float):
+        self.free_table[block_id].last_accessed = last_accessed
+
+    def remove(self, block_id: int):
+        if block_id not in self.free_table:
+            raise ValueError("Attempting to remove block that's not in the evictor")
+        self.free_table.pop(block_id)
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.free_table)
+
+
+class LFUEvictor(Evictor):
+    """Evict the least frequently accessed cached content since admission.
+
+    Counts track actual prefix-cache block references, including when a block
+    is already active in another sequence. Frequency resets on eviction.
+    """
+
+    def __init__(self):
+        self.free_table: Dict[int, BlockMetaData] = {}
+        self._frequency: Dict[int, int] = {}
+
+    def __contains__(self, block_id: int) -> bool:
+        return block_id in self.free_table
+
+    def record_admission(self, content_hash: int) -> None:
+        self._frequency.setdefault(content_hash, 0)
+
+    def record_hit(self, content_hash: int) -> None:
+        self._frequency[content_hash] = self._frequency.get(content_hash, 0) + 1
+
+    def evict(self) -> Tuple[int, int]:
+        if not self.free_table:
+            raise ValueError("No usable cache memory left")
+        block_id, meta = min(
+            self.free_table.items(),
+            key=lambda item: (
+                self._frequency.get(item[1].content_hash, 0),
+                item[1].last_accessed,
+                -item[1].num_hashed_tokens,
+                item[0],
+            ),
+        )
+        self.free_table.pop(block_id)
+        self._frequency.pop(meta.content_hash, None)
+        return block_id, meta.content_hash
+
+    def add(self, block_id: int, content_hash: int, num_hashed_tokens: int,
+            last_accessed: float):
+        self.record_admission(content_hash)
+        self.free_table[block_id] = BlockMetaData(
+            content_hash, num_hashed_tokens, last_accessed)
+
+    def update(self, block_id: int, last_accessed: float):
+        self.free_table[block_id].last_accessed = last_accessed
+
+    def remove(self, block_id: int):
+        if block_id not in self.free_table:
+            raise ValueError("Attempting to remove block that's not in the evictor")
+        self.free_table.pop(block_id)
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.free_table)
+
+
 def make_evictor(eviction_policy: EvictionPolicy) -> Evictor:
     if eviction_policy == EvictionPolicy.LRU:
         return LRUEvictor()
-    else:
-        raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")
+    if eviction_policy == EvictionPolicy.FIFO:
+        return FIFOEvictor()
+    if eviction_policy == EvictionPolicy.LFU:
+        return LFUEvictor()
+    raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")

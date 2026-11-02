@@ -203,3 +203,8 @@ benchmarks/*.json
 # Linting
 actionlint
 shellcheck*/
+
+# Milestone 2 dataset and generated files
+milestone2/data/
+milestone2/results/
+milestone2/backups/
