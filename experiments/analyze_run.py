@@ -243,6 +243,13 @@ def compare(runs: Dict[str, str], out_dir: str) -> None:
         fig, ax = plt.subplots(figsize=(5, 3.6))
         for n in names:
             t, f = data[n]["turn"], data[n]["frac"]
+            if len(set(t)) == 1:
+                # A single-turn run is one point at turn 0, which would sit
+                # under the multi-turn run's turn-0 point (same first turns).
+                # Draw it as a dashed reference line instead.
+                ax.axhline(f.mean() if len(f) else 0, ls="--", lw=1.2,
+                           color="gray", label=f"{n} (turn 0 only)")
+                continue
             turns = sorted(set(t))
             turns = [x for x in turns if (t == x).sum() >= 5][:15]
             ax.plot(turns, [f[t == x].mean() for x in turns], marker="o",
