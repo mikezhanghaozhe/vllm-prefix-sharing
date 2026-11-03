@@ -91,6 +91,14 @@ Two cases the tracker handles to stay in sync with the allocator:
   block table, so a block completed by that token is never cached. The tracker
   registers a decode block on the step after it fills, which matches this.
 
+Fixed vLLM v0 bug (`vllm/core/block/prefix_caching_block.py`):
+`find_cached_blocks_prefix` used a binary search that assumes "if block i is
+cached, every earlier block is too". LRU keeps that true, but FIFO and LFU can
+evict an early block of a conversation and keep later ones; the binary search
+then reported the evicted blocks as cache hits (about 1,500 fake hits per FIFO
+run). It is now a linear scan that stops at the first uncached block.
+`test_cached_prefix_lookup_stops_at_first_evicted_block` covers it.
+
 Known vLLM v0 quirk: when a preempted request waits, vLLM keeps the cached
 token count it computed while waiting (`ComputedBlocksTracker`), even if those
 blocks are evicted before the request runs again. vLLM then reports them as

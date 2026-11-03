@@ -381,3 +381,24 @@ def test_engine_tracker_matches_allocator_under_preemption(tmp_path, policy):
     assert tracker.stats["recomputes"] > 0  # the scenario did preempt
     assert tracker.stats["evict_unknown"] == 0
     assert set(tracker.live) == set(gpu._cached_blocks)
+
+
+def test_cached_prefix_lookup_stops_at_first_evicted_block():
+    """FIFO / LFU can evict an early block of a sequence and keep later ones.
+    vLLM's lookup used a binary search that then reported the evicted block
+    (and everything after it) as cached. It must stop at the first hole."""
+    from vllm.core.block.prefix_caching_block import (
+        PrefixCachingBlockAllocator)
+    bs = 4
+    alloc = PrefixCachingBlockAllocator(num_blocks=8, block_size=bs)
+    prev, blocks = None, []
+    for i in range(4):
+        prev = alloc.allocate_immutable_block(
+            prev_block=prev, token_ids=list(range(i * bs, (i + 1) * bs)))
+        blocks.append(prev)
+    alloc.mark_blocks_as_computed([])
+    hashes = [b.content_hash for b in blocks]
+    assert alloc.find_cached_blocks_prefix(hashes) == hashes
+    # Evict block 1 only: blocks 2 and 3 stay cached.
+    alloc._cached_blocks.pop(hashes[1])
+    assert alloc.find_cached_blocks_prefix(hashes) == hashes[:1]

@@ -1,8 +1,6 @@
 """Token blocks."""
-import sys
-from bisect import bisect_left
 from os.path import commonprefix
-from typing import (Callable, Dict, FrozenSet, Iterable, List, Optional, Set,
+from typing import (Dict, FrozenSet, Iterable, List, Optional, Set,
                     Tuple)
 
 from vllm.core.block.common import (CacheMetricData, CopyOnWriteTracker,
@@ -635,10 +633,12 @@ class PrefixCachingBlockAllocator(BlockAllocator):
         Given a list of block hashes, return the prefix of the block hashes that
         are all cached.
 
-        Since a block's block hash includes the hashes of all previous blocks,
-        and we only allocate/deallocate blocks in the entire sequence, so if a
-        block is cached, then all previous blocks are also cached. With this
-        property, we can use binary search to find the prefix of cached blocks.
+        Upstream used a binary search here, assuming that if a block is
+        cached then all previous blocks are cached too. That holds for LRU
+        eviction but not for policies such as FIFO or LFU, which can evict an
+        early block of a sequence while keeping later ones. The binary search
+        then reports evicted blocks as cached. A linear scan that stops at the
+        first uncached block is correct for every eviction policy.
 
         Args:
             block_hashes (List[int]): The list of block hashes.
@@ -655,21 +655,12 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             # We only consider the blocks that are marked as computed.
             return self.block_is_computed(cached_block_id)
 
-        def _bisect_left(a, x, key: Callable[[PrefixHash], bool]) -> int:
-
-            # python <= 3.10 don't have the key argument
-            if sys.version_info < (3, 10):
-                a = [key(e) for e in a]
-                return bisect_left(a, x)
-            else:
-                return bisect_left(a, x, key=key)
-
-        # Look for the first block that's not cached, and returns the prefix
-        # i.e. blocks that are cached.
-        idx = _bisect_left(block_hashes,
-                           True,
-                           key=lambda x: not _block_is_cached(x))
-        return block_hashes[:idx]
+        num_cached = 0
+        for block_hash in block_hashes:
+            if not _block_is_cached(block_hash):
+                break
+            num_cached += 1
+        return block_hashes[:num_cached]
 
 
 class PrefixCachingBlock(Block):
