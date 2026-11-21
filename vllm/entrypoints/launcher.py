@@ -36,7 +36,8 @@ async def serve_http(app: FastAPI,
     loop = asyncio.get_running_loop()
 
     # Serve on the already-bound socket; binding the port a second time
-    # fails on macOS.
+    # fails on macOS. Upstream made the same change in vLLM v0.7.3
+    # (PR #13113).
     server_task = loop.create_task(
         server.serve(sockets=[sock] if sock else None))
 

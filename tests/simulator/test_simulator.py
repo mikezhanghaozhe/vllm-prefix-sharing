@@ -13,7 +13,6 @@ import pytest
 import requests
 
 from vllm import EngineArgs, LLMEngine, SamplingParams
-from vllm.config import SimulatorConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.async_llm_engine import AsyncLLMEngine
 from vllm.simulator import Simulator
@@ -73,28 +72,14 @@ def run_to_completion(engine, prompts, sampling_params=None):
 
 def make_engine(**kwargs):
     kwargs.setdefault("model", MODEL)
-    kwargs.setdefault("simulator", True)
     return LLMEngine.from_engine_args(EngineArgs(**kwargs))
 
 
 # ----------------------------------------------------------- Simulator unit
 
 
-def test_lookup_matches_with_and_without_bos(tokenizer, trace_path):
-    sim = Simulator(SimulatorConfig(trace_path=trace_path), tokenizer, 16)
-    prompt = TRACE[0]["prompt"]
-    expected = tokenizer.encode(TRACE[0]["response"],
-                                add_special_tokens=False)
-
-    with_bos = tokenizer.encode(prompt)
-    without_bos = tokenizer.encode(prompt, add_special_tokens=False)
-    assert with_bos != without_bos
-    assert sim.get_response("a", with_bos) == expected
-    assert sim.get_response("b", without_bos) == expected
-
-
 def test_next_token_follows_response_then_eos(tokenizer, trace_path):
-    sim = Simulator(SimulatorConfig(trace_path=trace_path), tokenizer, 16)
+    sim = Simulator(trace_path, tokenizer)
     prompt_ids = tokenizer.encode(TRACE[0]["prompt"])
     expected = tokenizer.encode(TRACE[0]["response"],
                                 add_special_tokens=False)
@@ -112,33 +97,22 @@ def test_repeated_prompts_are_served_in_trace_order(tmp_path, tokenizer):
         {"prompt": "hello", "response": " first"},
         {"prompt": "hello", "response": " second"},
     ])
-    sim = Simulator(SimulatorConfig(trace_path=path), tokenizer, 16)
+    sim = Simulator(path, tokenizer)
     ids = tokenizer.encode("hello")
     first = tokenizer.encode(" first", add_special_tokens=False)
     second = tokenizer.encode(" second", add_special_tokens=False)
-    assert sim.get_response("1", ids) == first
-    assert sim.get_response("2", ids) == second
-    # Once the queue is down to one response it keeps being reused.
-    assert sim.get_response("3", ids) == second
+    assert sim.next_token("1", ids, 0) == first[0]
+    assert sim.next_token("2", ids, 0) == second[0]
     # A request keeps its response for its whole lifetime.
-    assert sim.get_response("1", ids) == first
+    assert sim.next_token("1", ids, 0) == first[0]
+    # The trace has no third "hello".
+    assert sim.next_token("3", ids, 0) == tokenizer.eos_token_id
 
 
-def test_unknown_prompt_gets_filler(tokenizer, trace_path):
-    config = SimulatorConfig(trace_path=trace_path, default_output_len=5)
-    sim = Simulator(config, tokenizer, 16)
-    response = sim.get_response("x", tokenizer.encode("not in the trace"))
-    assert len(response) == 5
-    assert sim.num_unmatched == 1
-
-
-def test_token_id_trace_entries(tmp_path, tokenizer):
-    path = write_trace(tmp_path / "t.jsonl", [{
-        "prompt_token_ids": [2, 100, 200],
-        "response_token_ids": [7, 8, 9]
-    }])
-    sim = Simulator(SimulatorConfig(trace_path=path), tokenizer, 16)
-    assert sim.get_response("r", [2, 100, 200]) == [7, 8, 9]
+def test_unknown_prompt_finishes_immediately(tokenizer, trace_path):
+    sim = Simulator(trace_path, tokenizer)
+    ids = tokenizer.encode("not in the trace")
+    assert sim.next_token("x", ids, 0) == tokenizer.eos_token_id
 
 
 # ------------------------------------------------------------ Engine (v0)
@@ -227,6 +201,7 @@ def test_preemption_with_small_cache(tmp_path):
     engine = make_engine(simulator_trace=write_trace(tmp_path / "t.jsonl",
                                                      entries),
                          num_gpu_blocks_override=8,
+                         max_model_len=128,
                          enable_prefix_caching=True)
     outputs, _ = run_to_completion(engine, [e["prompt"] for e in entries],
                                    SamplingParams(max_tokens=200))
@@ -242,15 +217,8 @@ def test_kv_cache_size_from_simulated_memory():
                                                    engine.parallel_config)
     assert engine.cache_config.num_gpu_blocks == GiB_bytes // block_bytes
 
-    engine = make_engine(num_gpu_blocks_override=123)
-    assert engine.cache_config.num_gpu_blocks == 123
-
-
-def test_simulated_step_latency(trace_path):
-    engine = make_engine(simulator_trace=trace_path, simulator_step_time=0.02)
-    start = time.time()
-    _, steps = run_to_completion(engine, [TRACE[0]["prompt"]])
-    assert time.time() - start >= steps * 0.02
+    engine = make_engine(num_gpu_blocks_override=200)
+    assert engine.cache_config.num_gpu_blocks == 200
 
 
 @pytest.mark.asyncio

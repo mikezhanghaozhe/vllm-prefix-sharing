@@ -1,7 +1,5 @@
 from typing import TYPE_CHECKING, Optional
 
-from vllm.logger import init_logger
-
 from .interface import Platform, PlatformEnum
 
 if TYPE_CHECKING:
@@ -9,13 +7,11 @@ if TYPE_CHECKING:
 else:
     VllmConfig = None
 
-logger = init_logger(__name__)
-
 
 class SimulatorPlatform(Platform):
-    """Platform used when model execution is replaced by the trace-driven
-    simulator. Tensors live on the CPU, but the engine-level behaviour
-    (async output processing, block size) mirrors the CUDA platform so the
+    """Platform used when no accelerator is found. Model execution is
+    replaced by the trace-driven SimulatorExecutor; engine-level behaviour
+    (async output processing, block size) follows the CUDA platform so the
     scheduler runs as it would on a GPU."""
     _enum = PlatformEnum.UNSPECIFIED
     device_name: str = "simulator"
@@ -33,10 +29,12 @@ class SimulatorPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        from vllm.config import SimulatorConfig
+        from vllm.executor.simulator_executor import SimulatorExecutor
 
-        if vllm_config.simulator_config is None:
-            vllm_config.simulator_config = SimulatorConfig()
+        # Both v0 engines (LLMEngine and AsyncLLMEngine) use an executor
+        # class given as the backend.
+        vllm_config.parallel_config.distributed_executor_backend = (
+            SimulatorExecutor)
 
         cache_config = vllm_config.cache_config
         if cache_config and cache_config.block_size is None:

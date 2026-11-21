@@ -3,24 +3,23 @@
 The engine (scheduler, block manager, prefix caching, continuous batching)
 runs unchanged. Only the forward pass is replaced: instead of running the
 model, the next token of each sequence is read from a pre-collected trace of
-prompts and responses.
+prompts and responses. 
 
-Trace format: one JSON object per line, with one of these prompt fields
+In other words, we already know the responses, and 
+this simulator pretends as workers (GPUs) to output the "responses".
+
+Trace format: one JSON object per line, either
     {"prompt": "<text>", "response": "<text>"}
     {"messages": [{"role": "user", "content": "..."}], "response": "<text>"}
-    {"prompt_token_ids": [...], "response_token_ids": [...]}
-"prompt" entries match requests to /v1/completions, "messages" entries match
-requests to /v1/chat/completions (the chat template is applied the same way
-the server applies it).
+"prompt" entries match requests to /v1/completions and "messages" entries
+match requests to /v1/chat/completions. Prompts are tokenized the same way
+those endpoints tokenize them, so a request matches its entry exactly.
 """
 import json
-import time
 from collections import deque
 from typing import Deque, Dict, List, Optional, Tuple
 
-from vllm.config import SimulatorConfig
 from vllm.logger import init_logger
-from vllm.sequence import ExecuteModelRequest
 from vllm.transformers_utils.tokenizer import AnyTokenizer
 
 logger = init_logger(__name__)
@@ -28,154 +27,76 @@ logger = init_logger(__name__)
 
 class Simulator:
 
-    def __init__(self, simulator_config: SimulatorConfig,
-                 tokenizer: AnyTokenizer, block_size: int) -> None:
-        self.config = simulator_config
+    def __init__(self, trace_path: Optional[str],
+                 tokenizer: AnyTokenizer) -> None:
         self.tokenizer = tokenizer
-        self.block_size = block_size
 
-        eos_token_id = getattr(tokenizer, "eos_token_id", None)
-        self.eos_token_id = eos_token_id if eos_token_id is not None else 0
-        # Token used for requests that are not in the trace.
-        filler = tokenizer.encode(" the", add_special_tokens=False)
-        self.filler_token_id = filler[-1] if filler else self.eos_token_id
+        # Prompt token ids -> responses of all trace entries with that
+        # prompt, handed out in trace order.
+        # Used for a request's first token, before the simulator has
+        # generated the request ID and associated it with response.
+        # We use Deque because there might be duplicated prompt.
+        # Example (token ids are illustrative): a trace with "hello" twice
+        # and "Tell me a joke." once gives
+        #   {(2, 42891): deque([[13, 1437], [6, 7, 8]]),
+        #    (2, 16215, 162, 10, 8018, 4): deque([[2612, 222, 5]])}
+        self._trace: Dict[Tuple[int, ...], Deque[List[int]]] = {}
 
-        # Responses keyed by prompt token ids, with a decoded-text key as a
-        # fallback for tokenization differences (e.g. a duplicated BOS).
-        # Identical prompts are queued and handed out in trace order.
-        self._by_tokens: Dict[Tuple[int, ...], Deque[List[int]]] = {}
-        self._by_text: Dict[str, Deque[List[int]]] = {}
         # request_id -> response token ids assigned to that request.
+        # Used for the later tokens, and kept until the request finishes.
+        # Example: after two "hello" requests arrive,
+        #   {"cmpl-1a2b-0": [13, 1437], "cmpl-3c4d-0": [6, 7, 8]}
+        # and _trace[(2, 42891)] is now empty.
         self._responses: Dict[str, List[int]] = {}
 
-        self.num_trace_entries = 0
-        self.num_matched = 0
-        self.num_unmatched = 0
+        if trace_path is not None:
+            with open(trace_path) as f:
+                for line in f:
+                    if line.strip():
+                        self.add_trace_entry(json.loads(line))
 
-        if simulator_config.trace_path is not None:
-            self.load_trace(simulator_config.trace_path)
-
-    # ---------------------------------------------------------------- trace
-
-    def load_trace(self, path: str) -> None:
-        start = time.time()
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    self.add_trace_entry(json.loads(line))
-        logger.info("Simulator loaded %d trace entries from %s in %.2fs",
-                    self.num_trace_entries, path,
-                    time.time() - start)
-
+    
     def add_trace_entry(self, entry: dict) -> None:
-        if "response_token_ids" in entry:
-            response = list(entry["response_token_ids"])
-        else:
-            response = self.tokenizer.encode(entry["response"],
-                                             add_special_tokens=False)
-
-        prompt_variants: List[List[int]] = []
-        if "prompt_token_ids" in entry:
-            prompt_variants.append(list(entry["prompt_token_ids"]))
-        elif "messages" in entry:
-            # Same as the chat endpoint: render the template, then tokenize
+        """Load the provided response in memory. Initially, all responses are associated with
+        the prompt token tuple. self._responses are gradually filled outside later."""
+        if "messages" in entry:
+            # /v1/chat/completions renders the chat template, then tokenizes
             # without adding special tokens again.
             text = self.tokenizer.apply_chat_template(
                 entry["messages"], tokenize=False, add_generation_prompt=True)
-            prompt_variants.append(
-                self.tokenizer.encode(text, add_special_tokens=False))
-        elif "prompt" in entry:
-            # Completions endpoint adds special tokens by default; also accept
-            # clients that disable it.
-            prompt_variants.append(self.tokenizer.encode(entry["prompt"]))
-            prompt_variants.append(
-                self.tokenizer.encode(entry["prompt"],
-                                      add_special_tokens=False))
+            prompt = self.tokenizer.encode(text, add_special_tokens=False)
         else:
-            raise ValueError("Trace entry needs 'prompt', 'messages' or "
-                             f"'prompt_token_ids': {entry}")
+            # /v1/completions adds special tokens (e.g. BOS) by default.
+            prompt = self.tokenizer.encode(entry["prompt"])
+        response = self.tokenizer.encode(entry["response"],
+                                         add_special_tokens=False)
+        self._trace.setdefault(tuple(prompt), deque()).append(response)
 
-        # All keys of one prompt share a queue so each response is handed
-        # out only once.
-        keys = [tuple(ids) for ids in prompt_variants]
-        queue = next((self._by_tokens[k] for k in keys if k in self._by_tokens),
-                     None)
-        if queue is None:
-            queue = deque()
-        for key in keys:
-            self._by_tokens[key] = queue
-        self._by_text.setdefault(self._text_key(prompt_variants[0]), queue)
-        queue.append(response)
-        self.num_trace_entries += 1
-
-    def _text_key(self, token_ids: List[int]) -> str:
-        return self.tokenizer.decode(token_ids,
-                                     skip_special_tokens=True).strip()
-
-    # ------------------------------------------------------------- requests
-
-    def _lookup(self, prompt_token_ids: List[int]) -> Optional[List[int]]:
-        queue = self._by_tokens.get(tuple(prompt_token_ids))
-        if not queue:
-            queue = self._by_text.get(self._text_key(prompt_token_ids))
-        if not queue:
-            return None
-        # Keep the last response so repeated prompts still match.
-        return queue.popleft() if len(queue) > 1 else queue[0]
-
-    def get_response(self, request_id: str,
-                     prompt_token_ids: List[int]) -> List[int]:
-        """Response token ids for a request, assigned on first use."""
-        response = self._responses.get(request_id)
-        if response is None:
-            response = self._lookup(prompt_token_ids)
-            if response is None:
-                self.num_unmatched += 1
-                if self.config.trace_path is not None:
-                    logger.warning(
-                        "Simulator: request %s is not in the trace, "
-                        "generating %d filler tokens.", request_id,
-                        self.config.default_output_len)
-                response = ([self.filler_token_id] *
-                            self.config.default_output_len)
-            else:
-                self.num_matched += 1
-            self._responses[request_id] = response
-        return response
 
     def next_token(self, request_id: str, prompt_token_ids: List[int],
                    num_output_tokens: int) -> int:
         """Token generated after `num_output_tokens` tokens; EOS once the
         response is exhausted, so the request finishes like a real one."""
-        response = self.get_response(request_id, prompt_token_ids)
+        response = self._responses.get(request_id)
+
+        # Case for first output token.
+        # When simulating the first output token, the request_id has not been
+        # assigned to response. This step associates the request_id with the response.
+        if response is None:
+            responses = self._trace.get(tuple(prompt_token_ids))
+            if responses:
+                response = responses.popleft()
+            else:
+                logger.warning("Simulator: request %s is not in the trace.",
+                               request_id)
+                response = []
+            self._responses[request_id] = response
+
+        # If we reach the end of the response, return EOS.
         if num_output_tokens < len(response):
             return response[num_output_tokens]
-        return self.eos_token_id
+        return self.tokenizer.eos_token_id
 
     def free_requests(self, request_ids: List[str]) -> None:
         for request_id in request_ids:
             self._responses.pop(request_id, None)
-
-    # -------------------------------------------------------------- latency
-
-    def step_latency(self, execute_model_req: ExecuteModelRequest) -> float:
-        """Simulated duration of one engine step. Prefill tokens served from
-        the prefix cache are free."""
-        num_uncached_prefill_tokens = 0
-        num_decode_seqs = 0
-        for metadata in execute_model_req.seq_group_metadata_list:
-            if metadata.is_prompt:
-                chunk = metadata.token_chunk_size or 0
-                seq_data = next(iter(metadata.seq_data.values()))
-                num_computed = seq_data.get_num_computed_tokens()
-                num_cached = (len(metadata.computed_block_nums or []) *
-                              self.block_size)
-                cached_in_chunk = min(chunk, max(0, num_cached - num_computed))
-                num_uncached_prefill_tokens += chunk - cached_in_chunk
-            else:
-                num_decode_seqs += len(metadata.seq_data)
-        return (self.config.step_time +
-                self.config.prefill_time_per_token *
-                num_uncached_prefill_tokens +
-                self.config.decode_time_per_seq * num_decode_seqs)

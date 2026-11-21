@@ -1,5 +1,3 @@
-import os
-
 from .interface import _Backend  # noqa: F401
 from .interface import CpuArchEnum, Platform, PlatformEnum
 
@@ -93,13 +91,7 @@ try:
 except Exception:
     pass
 
-# Set VLLM_SIMULATOR=1 to use the simulator even when an accelerator exists.
-is_simulator = os.environ.get("VLLM_SIMULATOR", "0") == "1"
-
-if is_simulator:
-    from .simulator import SimulatorPlatform
-    current_platform = SimulatorPlatform()
-elif is_tpu:
+if is_tpu:
     # people might install pytorch built with cuda but run on tpu
     # so we need to check tpu first
     from .tpu import TpuPlatform

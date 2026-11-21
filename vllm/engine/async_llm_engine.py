@@ -624,10 +624,7 @@ class AsyncLLMEngine(EngineClient):
             cls, engine_config: VllmConfig) -> Type[ExecutorAsyncBase]:
         distributed_executor_backend = (
             engine_config.parallel_config.distributed_executor_backend)
-        if engine_config.simulator_config is not None:
-            from vllm.executor.simulator_executor import SimulatorExecutor
-            executor_class = SimulatorExecutor
-        elif isinstance(distributed_executor_backend, type):
+        if isinstance(distributed_executor_backend, type):
             if not issubclass(distributed_executor_backend, ExecutorAsyncBase):
                 raise TypeError(
                     "distributed_executor_backend must be a subclass of "
