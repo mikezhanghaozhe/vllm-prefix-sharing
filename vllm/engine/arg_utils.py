@@ -13,8 +13,8 @@ from vllm.config import (CacheConfig, CompilationConfig, ConfigFormat,
                          KVTransferConfig, LoadConfig, LoadFormat, LoRAConfig,
                          ModelConfig, ObservabilityConfig, ParallelConfig,
                          PoolerConfig, PromptAdapterConfig, SchedulerConfig,
-                         SpeculativeConfig, TaskOption, TokenizerPoolConfig,
-                         VllmConfig)
+                         SimulatorConfig, SpeculativeConfig, TaskOption,
+                         TokenizerPoolConfig, VllmConfig)
 from vllm.executor.executor_base import ExecutorBase
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS
@@ -198,6 +198,10 @@ class EngineArgs:
     kv_transfer_config: Optional[KVTransferConfig] = None
 
     generation_config: Optional[str] = None
+
+    # Trace-driven simulator (replaces model execution).
+    simulator_trace: Optional[str] = None
+    simulator_kv_cache_memory_gb: float = 8.0
 
     def __post_init__(self):
         if not self.tokenizer:
@@ -956,6 +960,19 @@ class EngineArgs:
             "loaded from model. If set to a folder path, the generation config "
             "will be loaded from the specified folder path.")
 
+        parser.add_argument(
+            '--simulator-trace',
+            type=nullable_str,
+            default=EngineArgs.simulator_trace,
+            help='JSONL trace of prompts and responses for the simulator to '
+            'replay.')
+        parser.add_argument(
+            '--simulator-kv-cache-memory-gb',
+            type=float,
+            default=EngineArgs.simulator_kv_cache_memory_gb,
+            help='Simulated GPU memory (GiB) for the KV cache. Ignored if '
+            '--num-gpu-blocks-override is set.')
+
         return parser
 
     @classmethod
@@ -1249,6 +1266,9 @@ class EngineArgs:
             prompt_adapter_config=prompt_adapter_config,
             compilation_config=self.compilation_config,
             kv_transfer_config=self.kv_transfer_config,
+            simulator_config=SimulatorConfig(
+                trace_path=self.simulator_trace,
+                kv_cache_memory_gb=self.simulator_kv_cache_memory_gb),
         )
 
         if envs.VLLM_USE_V1:

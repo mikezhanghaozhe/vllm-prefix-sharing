@@ -2503,6 +2503,19 @@ class ObservabilityConfig:
                 f"installed. Original error:\n{otel_import_error_traceback}")
 
 
+@dataclass
+class SimulatorConfig:
+    """Configuration for the trace-driven simulator that replaces model
+    execution (see vllm/simulator.py)."""
+
+    # JSONL trace with the prompts and responses to replay.
+    trace_path: Optional[str] = None
+
+    # Simulated GPU memory reserved for the KV cache, in GiB. Ignored if
+    # --num-gpu-blocks-override is set.
+    kv_cache_memory_gb: float = 8.0
+
+
 class KVTransferConfig(BaseModel):
     """Configuration for distributed KV cache transfer."""
 
@@ -2978,6 +2991,8 @@ class VllmConfig:
                                                   init=True)  # type: ignore
     kv_transfer_config: KVTransferConfig = field(default=None,
                                                  init=True)  # type: ignore
+    # Used by SimulatorExecutor when running on the simulator platform.
+    simulator_config: Optional[SimulatorConfig] = None
     instance_id: str = ""
 
     def compute_hash(self) -> str:
