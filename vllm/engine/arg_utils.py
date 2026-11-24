@@ -1007,9 +1007,9 @@ class EngineArgs:
             '--simulator-eviction-policy',
             type=str,
             default=EngineArgs.simulator_eviction_policy,
-            choices=['lru', 'lfu', 'fifo'],
             help='Eviction policy of the prefix cache (needs '
-            '--enable-prefix-caching).')
+            '--enable-prefix-caching): lru, lfu, fifo or ward, with WARD '
+            'options as e.g. "ward:cls=infer,share=0".')
         parser.add_argument(
             '--simulator-stats-path',
             type=nullable_str,

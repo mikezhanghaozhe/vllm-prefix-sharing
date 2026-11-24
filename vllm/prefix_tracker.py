@@ -47,14 +47,31 @@ def _vllm_hash_fn() -> HashFn:
 
 
 class _Life:
-    __slots__ = ("lid", "created", "last_access", "hits", "conv")
+    """One lifetime of a cached block. Besides the M2 fields it carries what
+    the workload-aware evictor (vllm/core/ward.py) needs:
+        wl      workload tag of the request that created the block
+        root    content hash of block 0 of that request (its system prompt /
+                template), used to infer the workload when there is no tag
+        parent  content hash of the previous block in the prefix chain
+        nchild  number of currently cached blocks whose parent this is
+        shared  True once a request of another conversation hit the block
+    """
+    __slots__ = ("lid", "created", "last_access", "hits", "conv", "wl",
+                 "root", "parent", "nchild", "shared")
 
-    def __init__(self, lid: int, now: float, conv: int) -> None:
+    def __init__(self, lid: int, now: float, conv: int,
+                 wl: Optional[str] = None, root: Optional[int] = None,
+                 parent: Optional[int] = None) -> None:
         self.lid = lid
         self.created = now
         self.last_access = now
         self.hits = 0
         self.conv = conv
+        self.wl = wl
+        self.root = root
+        self.parent = parent
+        self.nchild = 0
+        self.shared = False
 
 
 class PrefixCacheTracker:
@@ -72,8 +89,14 @@ class PrefixCacheTracker:
         self._next_lid = 0
         self._seen: Set[str] = set()
         # request_id -> {seq_id: (prev block hash, #registered blocks, conv,
-        #                         workload)}
+        #                         workload, root hash)}
         self._chain: Dict[str, Dict[int, tuple]] = {}
+        # M3: callbacks fn(content_hash, now) run whenever a block is created
+        # (the WARD evictor uses this for its ghost correction), and how many
+        # requests started with each block 0 (workload inference).
+        self.create_hooks: List[Callable[[int, float], None]] = []
+        from vllm.core.ward import RootClasses
+        self.roots = RootClasses()
         self.stats: Dict[str, int] = dict(requests=0,
                                           prompt_tokens=0,
                                           cached_tokens=0,
@@ -132,10 +155,16 @@ class PrefixCacheTracker:
     # ------------------------------------------------------ block lifetimes
 
     def _create(self, h: int, now: float, idx: int, conv: int,
-                implicit: bool = False, wl: Optional[str] = None) -> _Life:
-        life = _Life(self._next_lid, now, conv)
+                implicit: bool = False, wl: Optional[str] = None,
+                root: Optional[int] = None,
+                parent: Optional[int] = None) -> _Life:
+        life = _Life(self._next_lid, now, conv, wl, root, parent)
         self._next_lid += 1
         self.live[h] = life
+        if parent is not None:
+            p = self.live.get(parent)
+            if p is not None:
+                p.nchild += 1
         self.stats["created"] += 1
         rec: Dict[str, Any] = {"e": "c", "t": now, "l": life.lid, "i": idx,
                                "k": conv}
@@ -144,11 +173,20 @@ class PrefixCacheTracker:
         if wl is not None:
             rec["w"] = wl
         self._emit(rec)
+        for hook in self.create_hooks:
+            hook(h, now)
         return life
+
+    def root_class(self, root: Optional[int]):
+        """Workload class inferred from a request's first block (its system
+        prompt / template), see vllm/core/ward.py RootClasses."""
+        return self.roots.classify(root)
 
     def _hit(self, life: _Life, now: float, idx: int, conv: int,
              recompute: bool = False) -> None:
         same = int(conv != -1 and conv == life.conv)
+        if conv != -1 and not same:
+            life.shared = True
         rec: Dict[str, Any] = {"e": "h", "t": now, "l": life.lid, "i": idx,
                                "g": round(now - life.last_access, 6),
                                "s": same}
@@ -169,6 +207,11 @@ class PrefixCacheTracker:
             self.stats["evict_unknown"] += 1
             return
         self.stats["evictions"] += 1
+        parent = getattr(life, "parent", None)
+        if parent is not None:
+            p = self.live.get(parent)
+            if p is not None and p.nchild > 0:
+                p.nchild -= 1
         self._emit({"e": "e", "t": now, "l": life.lid, "n": life.hits})
 
     # ------------------------------------------------------------ requests
@@ -200,24 +243,30 @@ class PrefixCacheTracker:
         n_full = len(tokens) // bs
         hit_blocks = min(num_hit_blocks, n_full)
 
+        root: Optional[int] = None
         if self.track_blocks:
             prev: Optional[int] = None
             for i in range(n_full):
                 h = self._hash(prev, tokens[i * bs:(i + 1) * bs])
+                if i == 0:
+                    root = h
+                    if not recompute:
+                        self.roots.observe(h)
                 life = self.live.get(h)
                 if i < hit_blocks:
                     if life is None:
                         # The allocator hit a block we never saw created.
                         self.stats["untracked_hits"] += 1
                         life = self._create(h, now, i, conv, implicit=True,
-                                            wl=wl)
+                                            wl=wl, root=root, parent=prev)
                     self._hit(life, now, i, conv, recompute)
                 elif life is None:
-                    self._create(h, now, i, conv, wl=wl)
+                    self._create(h, now, i, conv, wl=wl, root=root,
+                                 parent=prev)
                 prev = h
             chain = self._chain.setdefault(request_id, {})
             for seq_id in seq_datas:
-                chain[seq_id] = (prev, n_full, conv, wl)
+                chain[seq_id] = (prev, n_full, conv, wl, root)
 
         if recompute:
             self.stats["recomputes"] += 1
@@ -255,7 +304,7 @@ class PrefixCacheTracker:
         if total % bs:
             return
         k = total // bs - 1
-        prev, n_reg, conv, wl = state
+        prev, n_reg, conv, wl, root = state
         if n_reg == k + 1:
             return  # already registered
         # get_token_ids() returns vLLM's list without copying; only slice it.
@@ -266,8 +315,10 @@ class PrefixCacheTracker:
                 prev = self._hash(prev, all_tokens[j * bs:(j + 1) * bs])
         h = self._hash(prev, all_tokens[k * bs:])
         if h not in self.live:
-            self._create(h, now, k, conv, wl=wl)
-        self._chain[request_id][seq_id] = (h, k + 1, conv, wl)
+            self._create(h, now, k, conv, wl=wl,
+                         root=root if root is not None else h, parent=prev)
+        self._chain[request_id][seq_id] = (h, k + 1, conv, wl,
+                                           root if root is not None else h)
 
     def free_requests(self, request_ids: Sequence[str]) -> None:
         for rid in request_ids:

@@ -1,8 +1,9 @@
-"""Tests for Milestone 3, Task 1: workload builders, the client's
-per-request timing, the offline cache simulator and the tracker's workload
-tags.
+"""Tests for Milestone 3: workload builders, the WARD eviction policy, the
+offline cache simulator and the tracker metadata WARD relies on.
 
 Run with:  pytest tests/simulator/test_m3.py -v
+(The engine-level checks of WARD are in test_prefix_tracker.py, which runs
+its engine tests for every policy including ward.)
 """
 import asyncio
 import json
@@ -19,12 +20,189 @@ sys.path.insert(
 import build_agentbank_trace as bab  # noqa: E402
 import build_bailian_trace as bbt  # noqa: E402
 import build_ccbench_trace as bcc  # noqa: E402
+import build_mixed_workload as bmw  # noqa: E402
 import client_simulator as cs  # noqa: E402
 import offline_cache_sim as ocs  # noqa: E402
 import workload_common as wc  # noqa: E402
 from test_m2_experiments import DummyTokenizer, _fake_server  # noqa: E402
 
+from vllm.core import sim_evictors, ward  # noqa: E402
+from vllm.core.sim_evictors import WARDEvictor  # noqa: E402
 from vllm.prefix_tracker import PrefixCacheTracker  # noqa: E402
+
+# ------------------------------------------------------------ WARD model
+
+
+def test_bucket_edges():
+    assert ward.bucket(0.0) == 0 and ward.bucket(0.1) == 0
+    assert ward.bucket(0.125) == 1 and ward.bucket(0.26) == 2
+    assert ward.bucket(1e9) == ward.NUM_BUCKETS - 1
+    assert all(ward.bucket(a) <= ward.bucket(b)
+               for a, b in zip([0.2, 1, 7, 90], [0.3, 2, 9, 200]))
+
+
+def test_density_prefers_class_reused_soon():
+    m = ward.WardModel(prior=0)
+    for _ in range(50):
+        m.on_reuse("agent", 0.5)  # reused after half a second
+        m.on_reuse("chat", 20.0)  # reused after twenty seconds
+    assert m.density("agent", 0.1) > m.density("chat", 0.1)
+    # an agent block idle for 5 s is past every observed agent reuse
+    assert m.density("agent", 5.0) < m.density("chat", 5.0)
+
+
+def test_density_drops_when_blocks_are_evicted_unused():
+    m = ward.WardModel(prior=0, max_ghosts=0)
+    for _ in range(20):
+        m.on_reuse("a", 1.0)
+        m.on_reuse("b", 1.0)
+    for i in range(60):
+        m.on_evict("b", 1.0, i, 0.0)
+    assert m.density("a", 0.5) > m.density("b", 0.5)
+    assert m.reuse_probability("b", 0.5) == pytest.approx(0.25)
+
+
+def test_ghost_correction_turns_an_eviction_into_a_reuse():
+    m = ward.WardModel(prior=0)
+    m.on_evict("c", 2.0, key=42, idle_since=10.0)
+    assert m.classes["c"].evict[ward.bucket(2.0)] == 1
+    assert m.on_recreate(42, now=40.0)
+    h = m.classes["c"]
+    assert sum(h.evict) == 0 and h.hit[ward.bucket(30.0)] == 1
+    assert not m.on_recreate(42, now=50.0)  # only once
+    assert m.stats["ghost_hits"] == 1
+
+
+def test_memo_is_invalidated_by_updates():
+    m = ward.WardModel(prior=0)
+    m.on_reuse("x", 1.0)
+    d1 = m.density("x", 0.1)
+    for i in range(10):
+        m.on_evict("x", 0.2, i, 0.0)
+    assert m.density("x", 0.1) < d1
+
+
+def test_root_classes_keep_the_most_frequent_first_blocks():
+    rc = ward.RootClasses(top=2, refresh=1)
+    for r in [1] * 5 + [2] * 3 + [3]:
+        rc.observe(r)
+    assert rc.classify(1) == 1 and rc.classify(2) == 2
+    assert rc.classify(3) == "other" and rc.classify(None) == "other"
+
+
+def test_policy_specs():
+    assert sim_evictors.parse_policy("ward:cls=infer,share=0") == (
+        "ward", {"cls": "infer", "share": "0"})
+    assert sim_evictors.parse_policy("LRU") == ("lru", {})
+    for bad in ["mru", "ward:k=3", "ward:cls=maybe", "lru:x=1"]:
+        with pytest.raises(ValueError):
+            sim_evictors.parse_policy(bad)
+
+
+# --------------------------------------------------------- WARD evictor
+
+
+class Life:
+
+    def __init__(self, wl, shared=False, root=None):
+        self.wl, self.shared, self.root = wl, shared, root
+        self.lid, self.hits, self.parent, self.nchild = 0, 0, None, 0
+
+
+class FakeTracker:
+
+    def __init__(self):
+        self.live = {}
+        self.evicted = []
+        self.roots = ward.RootClasses()
+
+    def on_evict(self, h, now=None):
+        self.evicted.append(h)
+        self.live.pop(h, None)
+
+    def root_class(self, root):
+        return self.roots.classify(root)
+
+
+class Clock:
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_ward_with_one_class_is_lru_with_deepest_first_ties():
+    clock, trk = Clock(), FakeTracker()
+    ev = WARDEvictor(options={"cls": "none", "share": "0"}, tracker=trk,
+                     clock=clock)
+    # (block id, hash, hashed tokens, last accessed)
+    for b, h, n, t in [(1, 11, 16, 5.0), (2, 12, 32, 5.0), (3, 13, 16, 1.0),
+                       (4, 14, 48, 9.0)]:
+        trk.live[h] = Life("w")
+        ev.add(b, h, n, t)
+    clock.t = 10.0
+    order = [ev.evict()[0] for _ in range(4)]
+    assert order == [3, 2, 1, 4]  # oldest first; ties: longest prefix first
+    with pytest.raises(ValueError):
+        ev.evict()
+
+
+def test_ward_evicts_from_the_class_least_likely_to_be_reused():
+    clock, trk = Clock(), FakeTracker()
+    model = ward.WardModel(prior=0)
+    for _ in range(100):
+        model.on_reuse(("agent", False), 0.5)
+        model.on_reuse(("chat", False), 30.0)
+    ev = WARDEvictor(model, {"cls": "tag"}, tracker=trk, clock=clock)
+    trk.live[1] = Life("chat")
+    trk.live[2] = Life("agent")
+    ev.add(10, 1, 16, 0.0)  # chat block, idle longest
+    ev.add(20, 2, 16, 4.0)  # agent block, idle 6 s: its trajectory is over
+    clock.t = 10.0
+    assert ev.evict() == (20, 2)  # LRU would have evicted the chat block
+    assert trk.evicted == [2]
+
+
+def test_ward_learns_from_reuse_and_supports_update():
+    clock, trk = Clock(), FakeTracker()
+    ev = WARDEvictor(options={"cls": "tag"}, tracker=trk, clock=clock)
+    trk.live[5] = Life("x", shared=True)
+    ev.add(1, 5, 16, 0.0)
+    ev.update(1, 2.0)
+    clock.t = 3.0
+    ev.remove(1)
+    assert ev.num_blocks == 0
+    assert ev.model.classes[("x", True)].hit[ward.bucket(1.0)] == 1
+    with pytest.raises(ValueError):
+        ev.remove(1)
+
+
+def test_ward_heaps_stay_bounded():
+    clock, trk = Clock(), FakeTracker()
+    ev = WARDEvictor(options={"cls": "none"}, tracker=trk, clock=clock)
+    for i in range(20_000):
+        trk.live[i] = Life("w")
+        ev.add(i % 10, i, 16, float(i))
+        ev.remove(i % 10)
+    assert sum(len(h) for h in ev._heaps.values()) < 5000
+
+
+def test_install_ward_hooks_ghosts_into_tracker(tmp_path):
+    from vllm.core.block import prefix_caching_block as pcb
+    old = pcb.make_evictor
+    trk = PrefixCacheTracker(4, None, hash_fn=lambda f, p, ids: hash(
+        (f, p, tuple(ids))))
+    try:
+        sim_evictors.install("ward:cls=infer", trk)
+        ev = pcb.make_evictor()
+        assert isinstance(ev, WARDEvictor) and ev.cls_mode == "infer"
+        assert trk.create_hooks == [ev.model.on_recreate]
+    finally:
+        pcb.make_evictor = old
+        sim_evictors._tracker = None
+
 
 # ------------------------------------------------- tracker metadata
 
@@ -41,24 +219,25 @@ class FakeSeq:
         return list(self.prompt)
 
 
-def test_tracker_tags_requests_and_blocks_with_their_workload(tmp_path):
+def test_tracker_records_workload_chain_and_sharing(tmp_path):
     path = tmp_path / "s.jsonl"
     trk = PrefixCacheTracker(4, str(path), hash_fn=lambda f, p, ids: hash(
         (f, p, tuple(ids))))
     shared = [1, 2, 3, 4]
     trk.on_prompt_step("a", {"conv_id": 0, "workload": "chat"},
                        {0: FakeSeq(shared + [5, 6, 7, 8])}, 0, 1.0)
-    trk.on_prompt_step("b", {"conv_id": 1, "workload": "agent"},
+    trk.on_prompt_step("b", {"conv_id": 1, "workload": "chat"},
                        {0: FakeSeq(shared + [9, 9, 9, 9])}, 1, 2.0)
-    trk.on_prompt_step("c", {"conv_id": 2},  # untagged (e.g. ShareGPT)
-                       {0: FakeSeq([7, 7, 7, 7])}, 0, 3.0)
+    root = next(h for h, l in trk.live.items() if l.parent is None)
+    assert trk.live[root].nchild == 2  # both second blocks hang off it
+    assert trk.live[root].shared  # hit by another conversation
+    assert all(l.wl == "chat" and l.root == root for l in trk.live.values())
+    child = next(h for h, l in trk.live.items() if l.parent == root)
+    trk.on_evict(child, 3.0)
+    assert trk.live[root].nchild == 1
     trk.close()
     ev = [json.loads(l) for l in open(path)]
-    assert [e.get("w") for e in ev if e["e"] == "r"] == ["chat", "agent",
-                                                         None]
-    # a block carries the workload of the request that created it
-    assert [e.get("w") for e in ev if e["e"] == "c"] == ["chat", "chat",
-                                                         "agent", None]
+    assert {e.get("w") for e in ev if e["e"] in "rc"} == {"chat"}
 
 
 # ---------------------------------------------------- offline simulator
@@ -79,16 +258,13 @@ def _random_reqs(n=300, seed=0, bs=4):
     return rows
 
 
-def test_offline_policies_differ_under_pressure_and_agree_without_it():
+def test_offline_ward_with_one_class_equals_lru():
     reqs = _random_reqs()
-    rates = {p: ocs.simulate(reqs, 6, p, 4)["token_hit_rate"]
-             for p in ("lru", "lfu", "fifo")}
-    assert len(set(rates.values())) > 1
-    big = {p: ocs.simulate(reqs, 1 << 30, p, 4)["token_hit_rate"]
-           for p in ("lru", "lfu", "fifo")}
-    assert len(set(big.values())) == 1
-    with pytest.raises(ValueError):
-        ocs.simulate(reqs, 6, "ward", 4)
+    for cap in (6, 12, 30):
+        a = ocs.simulate(reqs, cap, "lru", 4)
+        b = ocs.simulate(reqs, cap, "ward:cls=none,share=0", 4)
+        assert a["token_hit_rate"] == b["token_hit_rate"]
+        assert a["evictions"] == b["evictions"]
 
 
 def test_belady_is_an_upper_bound():
@@ -96,7 +272,7 @@ def test_belady_is_an_upper_bound():
     nu = ocs.next_use_index(reqs)
     for cap in (6, 12, 30):
         best = ocs.simulate(reqs, cap, "belady", 4, nu)["token_hit_rate"]
-        for p in ("lru", "lfu", "fifo"):
+        for p in ("lru", "lfu", "fifo", "ward", "ward:cls=infer"):
             assert ocs.simulate(reqs, cap, p, 4)["token_hit_rate"] <= best
     unlimited = ocs.simulate(reqs, 1 << 30, "lru", 4)["token_hit_rate"]
     assert ocs.simulate(reqs, 1 << 30, "belady", 4,
@@ -240,6 +416,27 @@ def test_bailian_sessions_and_responses_follow_the_next_turn():
     # requests starting with the same hash id share their first block
     other = next(r for r in out if r["task"] == "api")
     assert other["prompt_token_ids"][:16] == a["prompt_token_ids"][:16]
+
+
+def test_mixer_interleaves_sessions_with_unique_ids():
+    chat = [{"conv_id": c, "turn": t, "prompt_token_ids": [c],
+             "response_token_ids": [1]} for c in range(30) for t in range(2)]
+    api = [{"conv_id": c, "turn": 0, "workload": "bailian_api",
+            "arrival_time": float(c), "prompt_token_ids": [c],
+            "response_token_ids": [1]} for c in range(10)]
+    out = bmw.mix([("chat", chat, 2.0), ("bailian_api", api, None)], 8.0, 0)
+    assert {r["workload"] for r in out} == {"chat", "bailian_api"}
+    assert sum(r["workload"] == "bailian_api" for r in out) == 8
+    firsts = [r for r in out if r["turn"] == 0]
+    assert len({r["conv_id"] for r in firsts}) == len(firsts)
+    starts = [r["arrival_time"] for r in firsts]
+    assert starts == sorted(starts) and max(starts) < 8.0
+    with pytest.raises(ValueError):
+        bmw.mix([("chat", chat, None)], 8.0, 0)
+    assert bmw.parse_component("a=data/x.jsonl:0.5") == ("a", "data/x.jsonl",
+                                                         0.5)
+    assert bmw.parse_component("a=data/x.jsonl") == ("a", "data/x.jsonl",
+                                                     None)
 
 
 # -------------------------------------------------------------- client

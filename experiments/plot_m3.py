@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Figures for Milestone 3, Task 1 (reads what m3_experiments.py wrote).
+"""Figures for Milestone 3 (reads what m3_experiments.py wrote).
 
     python experiments/plot_m3.py --results results/m3 --out figures/m3
 
@@ -11,6 +11,12 @@ Task 1 (each workload on its own, fixed cache size and block size)
   t1_reuse_portion.png     how much is reusable: unlimited-cache hit rate and
                            share of blocks never reused
   t1_hit_fraction_cdf.png  fraction of each request served from the cache
+Task 2 (the mixed workload)
+  t2_mixed_policy.png      hit rate per policy, overall and per workload
+  t2_capacity.png          hit rate vs cache size per policy (offline)
+  t2_ablation.png          WARD components switched off one at a time
+  t2_ttft.png              mean time to first token per policy and workload
+  t2_reuse_gap_by_workload.png  reuse gaps of each workload inside the mix
 A summary table (markdown) is written next to the figures.
 """
 import argparse
@@ -23,16 +29,22 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analyze_run  # noqa: E402
-from m3_experiments import TASK1_POLICIES, WORKLOADS, tag  # noqa: E402
+from m3_experiments import (TASK1_POLICIES, TASK2_POLICIES,  # noqa: E402
+                            WORKLOADS, tag)
 
 # Reference categorical palette (dataviz skill, references/palette.md),
 # assigned in fixed order so a policy / workload keeps its color everywhere.
 SLOTS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300",
          "#6250d6", "#e34948"]
-POLICY_ORDER = ["lru", "lfu", "fifo"]
+POLICY_ORDER = ["lru", "lfu", "fifo", "ward", "ward:cls=infer",
+                "ward:cls=none", "ward:share=0", "ward:ghost=0"]
 POLICY_COLOR = {p: SLOTS[i] for i, p in enumerate(POLICY_ORDER)}
 POLICY_COLOR["belady"] = "#8a8a85"  # reference, not a policy: neutral gray
-POLICY_LABEL = {"lru": "LRU", "lfu": "LFU", "fifo": "FIFO",
+POLICY_LABEL = {"lru": "LRU", "lfu": "LFU", "fifo": "FIFO", "ward": "WARD",
+                "ward:cls=infer": "WARD (inferred classes)",
+                "ward:cls=none": "WARD, one class",
+                "ward:share=0": "WARD, no shared split",
+                "ward:ghost=0": "WARD, no ghost correction",
                 "belady": "Belady (offline optimum)"}
 WL_ORDER = list(WORKLOADS)
 WL_COLOR = {w: SLOTS[i % len(SLOTS)] for i, w in enumerate(WL_ORDER)}
@@ -127,7 +139,7 @@ def task1(results: str, out: str, cap: int, lines: List[str]) -> None:
     ax.set(ylabel="token hit rate", ylim=(0, 1),
            title=f"Prefix cache hit rate per workload ({cap // 1024}K-token "
            "cache, block 16)")
-    ax.legend(ncol=4, fontsize=8, loc="upper center",
+    ax.legend(ncol=5, fontsize=8, loc="upper center",
               bbox_to_anchor=(0.5, -0.28))
     save(plt, fig, out, "t1_policy_hit_rate.png")
 
@@ -155,7 +167,7 @@ def task1(results: str, out: str, cap: int, lines: List[str]) -> None:
                                  squeeze=False)
         for ax, w in zip(axes.flat, have):
             caps = sorted({r["capacity_tokens"] for r in off[w]["results"]})
-            for p in ["lru", "lfu", "fifo", "belady"]:
+            for p in ["lru", "lfu", "fifo", "ward", "belady"]:
                 ys = [offline_rate(off[w], p, c) for c in caps]
                 if any(y is not None for y in ys):
                     ax.plot([c / 1024 for c in caps], ys, marker="o",
@@ -171,7 +183,7 @@ def task1(results: str, out: str, cap: int, lines: List[str]) -> None:
             ax.axis("off")
         axes[0][0].set_ylabel("token hit rate")
         h, l = axes[0][0].get_legend_handles_labels()
-        fig.legend(h, l, ncol=4, loc="lower center", fontsize=8,
+        fig.legend(h, l, ncol=5, loc="lower center", fontsize=8,
                    bbox_to_anchor=(0.5, -0.02))
         fig.tight_layout(rect=(0, 0.06, 1, 1))
         fig.savefig(os.path.join(out, "t1_capacity_curves.png"), dpi=170)
@@ -231,6 +243,115 @@ def task1(results: str, out: str, cap: int, lines: List[str]) -> None:
             f"{100 * (s['frac_hits_same_conversation'] or 0):.1f}% |")
 
 
+# ------------------------------------------------------------------ task 2
+
+def task2(results: str, out: str, cap: int, lines: List[str]) -> None:
+    plt = setup()
+    root = os.path.join(results, "task2")
+    summ = {p: load_summary(os.path.join(root, f"mixed_{tag(p)}"))
+            for p in TASK2_POLICIES}
+    pols = [p for p in TASK2_POLICIES if summ[p]]
+    off = load_offline(results, "mixed")
+    if pols:
+        wls = [w for w in summ[pols[0]]["by_workload"] if w != "-"]
+        groups = ["overall"] + wls
+        vals = {p: [summ[p]["token_hit_rate"]] +
+                [summ[p]["by_workload"][w]["token_hit_rate"] for w in wls]
+                for p in pols}
+        series = list(pols)
+        if off:
+            vals["belady"] = [offline_rate(off, "belady", cap)] + [
+                offline_rate(off, "belady", cap, w) for w in wls]
+            series.append("belady")
+        fig, ax = plt.subplots(figsize=(8, 3.6))
+        grouped_bars(ax, groups, series, vals, POLICY_COLOR, POLICY_LABEL,
+                     {"belady": "////"})
+        ax.set(ylabel="token hit rate", ylim=(0, 1),
+               title=f"Mixed workload ({cap // 1024}K-token cache)")
+        ax.legend(ncol=3, fontsize=8, loc="upper center",
+                  bbox_to_anchor=(0.5, -0.25))
+        save(plt, fig, out, "t2_mixed_policy.png")
+
+        lines.append(f"\n### Task 2: mixed workload ({cap // 1024}K-token "
+                     "cache, engine; Belady offline)\n")
+        lines.append("| policy | " + " | ".join(groups) +
+                     " | mean TTFT (ms) |")
+        lines.append("|---" * (len(groups) + 2) + "|")
+        for p in series:
+            ttft = (f"{1e3 * summ[p]['ttft_mean']:.0f}" if p in summ and
+                    summ[p] and summ[p]["ttft_mean"] else "-")
+            lines.append(f"| {POLICY_LABEL[p]} | " + " | ".join(
+                "-" if v is None else f"{100 * v:.1f}%" for v in vals[p]) +
+                f" | {ttft} |")
+
+        fig, ax = plt.subplots(figsize=(7, 3.4))
+        tv = {p: [summ[p]["by_workload"][w]["ttft_mean"] * 1e3
+                  if summ[p]["by_workload"][w]["ttft_mean"] else None
+                  for w in wls] for p in pols}
+        grouped_bars(ax, wls, pols, tv, POLICY_COLOR, POLICY_LABEL)
+        ax.set(ylabel="mean TTFT (ms, simulated)",
+               title="Time to first token in the mix")
+        ax.legend(fontsize=8, ncol=3)
+        save(plt, fig, out, "t2_ttft.png")
+
+        d = analyze_run.derive(analyze_run.load_run(
+            os.path.join(root, "mixed_lru")))
+        fig, ax = plt.subplots(figsize=(5.4, 3.6))
+        for w in wls:
+            g = d["gaps"][d["wl_hit"] == w]
+            cdf(ax, np.maximum(g, 1e-3), color=WL_COLOR.get(w, INK),
+                label=w, lw=2)
+        ax.set(xscale="log", ylim=(0, 1), ylabel="CDF over block reuses",
+               xlabel="time since the block's previous access (s)",
+               title="Reuse gaps inside the mix (LRU)")
+        ax.legend(fontsize=8)
+        save(plt, fig, out, "t2_reuse_gap_by_workload.png")
+
+    if off:
+        caps = sorted({r["capacity_tokens"] for r in off["results"]})
+        fig, ax = plt.subplots(figsize=(5.6, 3.8))
+        for p in ["lru", "lfu", "fifo", "ward", "ward:cls=infer", "belady"]:
+            ys = [offline_rate(off, p, c) for c in caps]
+            if any(y is not None for y in ys):
+                ax.plot([c / 1024 for c in caps], ys, marker="o",
+                        color=POLICY_COLOR[p], label=POLICY_LABEL[p],
+                        ls="--" if p == "belady" else "-")
+        ax.axhline(off["unlimited_hit_rate"], color=MUTED, lw=1, ls=":",
+                   label="unlimited cache")
+        ax.set(xscale="log", ylim=(0, 1), ylabel="token hit rate",
+               xlabel="cache size (K tokens)",
+               title="Mixed workload: hit rate vs cache size (offline)")
+        ax.set_xticks([c / 1024 for c in caps])
+        ax.set_xticklabels([f"{c // 1024}" for c in caps])
+        ax.legend(fontsize=8)
+        save(plt, fig, out, "t2_capacity.png")
+
+        abl = ["lru", "ward", "ward:cls=infer", "ward:cls=none",
+               "ward:share=0", "ward:ghost=0"]
+        abl = [p for p in abl if offline_rate(off, p, caps[0]) is not None]
+        vals = {p: [offline_rate(off, p, c) for c in caps] for p in abl}
+        fig, ax = plt.subplots(figsize=(8, 3.4))
+        grouped_bars(ax, [f"{c // 1024}K" for c in caps], abl, vals,
+                     POLICY_COLOR, POLICY_LABEL)
+        lo = min(v for vs in vals.values() for v in vs if v is not None)
+        ax.set(ylabel="token hit rate", ylim=(max(0, lo - 0.08), 1),
+               xlabel="cache size",
+               title="WARD ablation on the mixed workload (offline)")
+        ax.legend(fontsize=8, ncol=3, loc="upper left")
+        save(plt, fig, out, "t2_ablation.png")
+
+        lines.append("\n### Task 2: offline sweep on the mixed workload\n")
+        cols = ["lru", "lfu", "fifo", "ward", "ward:cls=infer",
+                "ward:cls=none", "ward:share=0", "ward:ghost=0", "belady"]
+        cols = [p for p in cols if offline_rate(off, p, caps[0]) is not None]
+        lines.append("| cache | " + " | ".join(POLICY_LABEL[p]
+                                              for p in cols) + " |")
+        lines.append("|---" * (len(cols) + 1) + "|")
+        for c in caps:
+            lines.append(f"| {c // 1024}K | " + " | ".join(
+                f"{100 * offline_rate(off, p, c):.1f}%" for p in cols) + " |")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
@@ -240,8 +361,9 @@ def main() -> None:
                     help="the engine runs' cache size")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    lines = ["# Milestone 3, Task 1 results"]
+    lines = ["# Milestone 3 results"]
     task1(args.results, args.out, args.cache_tokens, lines)
+    task2(args.results, args.out, args.cache_tokens, lines)
     with open(os.path.join(args.out, "summary.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("wrote", os.path.join(args.out, "summary.md"))

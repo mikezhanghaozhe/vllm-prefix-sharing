@@ -25,11 +25,11 @@ Timing comes from an engine run of the same workload (client.jsonl: send
 time and end-to-end latency of every request, times the run's time scale),
 so offline policies see exactly the arrival / completion order of that run.
 
-Policies: lru, fifo, lfu, belady.
+Policies: lru, fifo, lfu, belady, ward[:options] (vllm/core/ward.py).
 
     python experiments/offline_cache_sim.py --workload data/agentbank.jsonl \
         --timing results/m3/task1/agentbank_lru \
-        --capacities 65536 131072 262144 --policies lru lfu fifo belady \
+        --capacities 65536 131072 262144 --policies lru lfu fifo belady ward \
         --out results/m3/offline/agentbank.json
 """
 import argparse
@@ -44,6 +44,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+from vllm.core import ward as W  # noqa: E402  (pure Python, no vLLM deps)
 
 INF = float("inf")
 
@@ -139,13 +141,18 @@ def synthetic_timing(rows, rate, think_mean, seed, step=0.008,
 
 
 class Block:
-    __slots__ = ("ref", "depth", "t_created", "t_free", "hits", "ver")
+    __slots__ = ("ref", "depth", "parent", "nchild", "wl", "root", "conv",
+                 "shared", "t_created", "t_free", "hits", "cls", "ver")
 
-    def __init__(self, depth, now):
+    def __init__(self, depth, parent, wl, root, conv, now):
         self.ref = 0
-        self.depth = depth
+        self.depth, self.parent = depth, parent
+        self.nchild = 0
+        self.wl, self.root, self.conv = wl, root, conv
+        self.shared = False
         self.t_created = self.t_free = now
         self.hits = 0
+        self.cls = None
         self.ver = 0
 
 
@@ -156,21 +163,38 @@ class Cache:
                  next_use: Optional[Dict[int, List[float]]] = None,
                  seed: int = 0) -> None:
         self.capacity = capacity
-        self.name = policy.strip().lower()
+        self.name, opts = W.parse_options(policy)
         self.blocks: Dict[int, Block] = {}
         self.pool_heap: List[Tuple[tuple, int, int]] = []
+        self.class_heaps: Dict[Any, List[Tuple[tuple, int, int]]] = {}
         self.n_pool = 0
         self.next_use = next_use
         self.evictions = 0
         self.overflow = 0
         self._ver = 0  # global, so a stale heap entry never matches a
         # block that was evicted and computed again
-        if self.name not in ("lru", "fifo", "lfu", "belady"):
+        self.roots = W.RootClasses()
+        if self.name == "ward":
+            o = W.ward_options(opts)
+            self.cls_mode = o["cls"]
+            self.split_shared = o["share"] == "1"
+            self.model = W.WardModel(
+                max_ghosts=200_000 if o["ghost"] == "1" else 0)
+        elif self.name not in ("lru", "fifo", "lfu", "belady"):
             raise ValueError(f"unknown policy {policy!r}")
         if self.name == "belady" and next_use is None:
             raise ValueError("belady needs next_use")
 
     # --- policy hooks ------------------------------------------------------
+    def _cls(self, b: Block):
+        if self.cls_mode == "tag":
+            base = b.wl
+        elif self.cls_mode == "infer":
+            base = self.roots.classify(b.root)
+        else:
+            base = "all"
+        return (base, b.shared if self.split_shared else False)
+
     def _priority(self, h: int, b: Block, now: float) -> tuple:
         if self.name == "lru":
             return (b.t_free, -b.depth)
@@ -189,18 +213,42 @@ class Cache:
         self.n_pool += 1
         self._ver += 1
         b.ver = self._ver
-        heapq.heappush(self.pool_heap, (self._priority(h, b, now), b.ver, h))
+        if self.name == "ward":
+            # same order as the engine's WARDEvictor: per-class LRU heaps
+            b.cls = self._cls(b)
+            heapq.heappush(self.class_heaps.setdefault(b.cls, []),
+                           ((now, -b.depth), b.ver, h))
+        else:
+            heapq.heappush(self.pool_heap,
+                           (self._priority(h, b, now), b.ver, h))
 
     def _pool_remove(self, h: int, b: Block, now: float) -> None:
         """b leaves the pool because it is reused."""
         self.n_pool -= 1
         b.ver = -1  # invalidates its heap entry
+        if self.name == "ward":
+            self.model.on_reuse(b.cls, now - b.t_free)
 
     def _valid(self, entry) -> bool:
         b = self.blocks.get(entry[2])
         return b is not None and b.ref == 0 and b.ver == entry[1]
 
     def _victim(self, now: float) -> int:
+        if self.name == "ward":
+            heads = {}
+            for cls in list(self.class_heaps):
+                heap = self.class_heaps[cls]
+                while heap and not self._valid(heap[0]):
+                    heapq.heappop(heap)
+                if heap:
+                    heads[cls] = heap[0][0]
+                else:
+                    del self.class_heaps[cls]
+            cls = W.pick_class(heads, self.model, now)
+            _, _, h = heapq.heappop(self.class_heaps[cls])
+            b = self.blocks[h]
+            self.model.on_evict(cls, now - b.t_free, h, b.t_free)
+            return h
         while True:
             entry = heapq.heappop(self.pool_heap)
             if self._valid(entry):
@@ -210,17 +258,25 @@ class Cache:
         if self.n_pool == 0:
             return False
         h = self._victim(now)
-        del self.blocks[h]
+        b = self.blocks.pop(h)
         self.n_pool -= 1
         self.evictions += 1
+        if b.parent is not None and b.parent in self.blocks:
+            p = self.blocks[b.parent]
+            p.nchild = max(0, p.nchild - 1)
         return True
 
-    def _insert(self, h: int, depth: int, now: float) -> Optional[Block]:
+    def _insert(self, h: int, depth: int, parent: Optional[int], wl, root,
+                conv, now: float) -> Optional[Block]:
         if len(self.blocks) >= self.capacity and not self._evict_one(now):
             self.overflow += 1
             return None
-        b = Block(depth, now)
+        b = Block(depth, parent, wl, root, conv, now)
         self.blocks[h] = b
+        if parent is not None and parent in self.blocks:
+            self.blocks[parent].nchild += 1
+        if self.name == "ward":
+            self.model.on_recreate(h, now)
         return b
 
     # --- requests ------------------------------------------------------------
@@ -228,33 +284,43 @@ class Cache:
         """-> (hit blocks, hashes pinned for the request)."""
         hit, contiguous = 0, True
         pinned: List[int] = []
+        root = r.prompt[0] if r.prompt else None
+        if root is not None:
+            self.roots.observe(root)
+        parent = None
         for i, h in enumerate(r.prompt):
             b = self.blocks.get(h)
             if b is not None:
                 if contiguous:
                     hit += 1
                     b.hits += 1
+                    if b.conv != r.conv:
+                        b.shared = True
                 if b.ref == 0:
                     self._pool_remove(h, b, now)
             else:
                 contiguous = False
-                b = self._insert(h, i, now)
+                b = self._insert(h, i, parent, r.wl, root, r.conv, now)
             if b is not None:
                 b.ref += 1
                 pinned.append(h)
+            parent = h
         return hit, pinned
 
     def finish(self, r: Req, pinned: List[int], now: float) -> None:
+        root = r.prompt[0] if r.prompt else (r.resp[0] if r.resp else None)
+        parent = r.prompt[-1] if r.prompt else None
         depth = len(r.prompt)
         for h in r.resp:
             b = self.blocks.get(h)
             if b is None:
-                b = self._insert(h, depth, now)
+                b = self._insert(h, depth, parent, r.wl, root, r.conv, now)
             elif b.ref == 0:
                 self._pool_remove(h, b, now)
             if b is not None:
                 b.ref += 1
                 pinned.append(h)
+            parent = h
             depth += 1
         for h in pinned:
             b = self.blocks.get(h)
@@ -303,6 +369,8 @@ def simulate(reqs: List[Req], capacity: int, policy: str, bs: int,
                                                                    1),
                                "prompt_tokens": tot_tok[w]}
                            for w in sorted(tot_tok)}}
+    if cache.name == "ward":
+        out["ward_stats"] = dict(cache.model.stats)
     return out
 
 
@@ -316,7 +384,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--capacities", type=int, nargs="+", required=True,
                     help="cache capacities in tokens")
     ap.add_argument("--policies", nargs="+",
-                    default=["lru", "fifo", "lfu", "belady"])
+                    default=["lru", "fifo", "lfu", "belady", "ward"])
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--rate", type=float, default=2.0)
     ap.add_argument("--think-mean", type=float, default=10.0)

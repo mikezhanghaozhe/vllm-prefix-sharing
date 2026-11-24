@@ -10,7 +10,7 @@ Cache parameters (Task 3):
                          so the capacity stays fixed when the block size varies);
                          default: the simulator's own size (--kv-cache-gb, 8 GiB)
     --block-size B       tokens per block (vLLM v0 accepts 8, 16, 32, 64, 128)
-    --eviction-policy P  lru | lfu | fifo
+    --eviction-policy P  lru | lfu | fifo | ward[:options] (M3)
     --no-prefix-caching  baseline without prefix caching
 
 --time-scale S runs the experiment S times faster: simulated step latencies and
@@ -86,7 +86,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--cache-tokens", type=int, default=None)
     ap.add_argument("--kv-cache-gb", type=float, default=8.0)
     ap.add_argument("--eviction-policy", default="lru",
-                    choices=["lru", "lfu", "fifo"])
+                    help="lru | lfu | fifo | ward[:options], see "
+                    "vllm/core/sim_evictors.py")
     ap.add_argument("--no-prefix-caching", dest="prefix_caching",
                     action="store_false")
     # simulated hardware speed (seconds)

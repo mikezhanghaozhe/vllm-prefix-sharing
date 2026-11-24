@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Milestone 3, Task 1 driver: the best eviction policy for each workload.
+"""Milestone 3 experiment driver: Task 1 (best policy per workload) and
+Task 2 (best policy for a mixed workload).
 
     python experiments/m3_experiments.py task1 [--workloads chat agent ...]
+    python experiments/m3_experiments.py task2
     python experiments/plot_m3.py --results results/m3 --out figures/m3
 
 Each run is skipped when its result already exists, so the driver can be
 stopped and resumed. Results:
     results/m3/task1/<workload>_<policy>/    engine runs (run_experiment.py)
+    results/m3/task2/mixed_<policy>/
     results/m3/offline/<workload>.json       offline capacity sweeps incl.
                                              Belady (offline_cache_sim.py),
                                              timed by the workload's LRU run
@@ -37,8 +40,11 @@ WORKLOADS: Dict[str, tuple] = {
     "bailian_think": ("bailian_think.jsonl", ["--max-model-len", "32768"]),
     "bailian_coder": ("bailian_coder.jsonl", ["--max-model-len", "32768"]),
 }
-TASK1_POLICIES = ["lru", "lfu", "fifo"]
-OFFLINE_POLICIES = ["lru", "lfu", "fifo", "belady"]
+TASK1_POLICIES = ["lru", "lfu", "fifo", "ward"]
+TASK2_POLICIES = ["lru", "lfu", "fifo", "ward", "ward:cls=infer"]
+OFFLINE_POLICIES = ["lru", "lfu", "fifo", "belady", "ward"]
+ABLATIONS = ["ward:cls=infer", "ward:cls=none", "ward:share=0",
+             "ward:ghost=0"]
 CAPACITIES = [65_536, 131_072, 262_144, 524_288, 1_048_576]
 
 
@@ -99,20 +105,38 @@ def task1(args) -> None:
                     os.path.join(args.results, "offline", f"{name}.json"))
 
 
+def task2(args) -> None:
+    root = os.path.join(args.results, "task2")
+    wl = os.path.join(args.data, args.mixed)
+    if not os.path.exists(wl):
+        sys.exit(f"{wl} missing: build it with build_mixed_workload.py "
+                 "(see README_M3.md)")
+    extra = ["--max-model-len", "32768"]
+    jobs = [("mixed", wl, extra, pol, os.path.join(root, f"mixed_{tag(pol)}"))
+            for pol in TASK2_POLICIES]
+    with ThreadPoolExecutor(args.jobs) as ex:
+        list(ex.map(lambda j: engine_run(*j, args), jobs))
+    offline_run(wl, os.path.join(root, "mixed_lru"),
+                OFFLINE_POLICIES + ABLATIONS,
+                os.path.join(args.results, "offline", "mixed.json"))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("task", choices=["task1"])
+    ap.add_argument("task", choices=["task1", "task2"])
     ap.add_argument("--data", default="data")
     ap.add_argument("--results", default="results/m3")
     ap.add_argument("--workloads", nargs="+", default=list(WORKLOADS),
                     choices=list(WORKLOADS))
+    ap.add_argument("--mixed", default="mixed.jsonl",
+                    help="Task 2 workload file inside --data")
     ap.add_argument("--cache-tokens", type=int, default=262_144)
     ap.add_argument("--time-scale", type=float, default=1.0)
     ap.add_argument("--jobs", type=int, default=2,
                     help="engine runs in parallel (each uses ~1 core)")
     args = ap.parse_args()
-    task1(args)
+    task1(args) if args.task == "task1" else task2(args)
 
 
 if __name__ == "__main__":

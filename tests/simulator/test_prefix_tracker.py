@@ -292,7 +292,7 @@ def _run(engine, prompts, max_tokens=64):
 
 
 @pytest.mark.engine
-@pytest.mark.parametrize("policy", ["lru", "lfu", "fifo"])
+@pytest.mark.parametrize("policy", ["lru", "lfu", "fifo", "ward"])
 def test_engine_tracker_hashes_match_allocator(tmp_path, policy):
     shared = "You are a helpful assistant. " * 20
     entries = [{"prompt": shared + f"Question {i}?", "response": f" Answer {i}.",
@@ -315,7 +315,7 @@ def test_engine_tracker_hashes_match_allocator(tmp_path, policy):
 
 
 @pytest.mark.engine
-@pytest.mark.parametrize("policy", ["lru", "lfu", "fifo"])
+@pytest.mark.parametrize("policy", ["lru", "lfu", "fifo", "ward"])
 def test_engine_evictions_use_the_installed_policy(tmp_path, policy):
     entries = [{"prompt": f"Distinct prompt number {i} " * 6,
                 "response": " ok " * 10, "conv_id": i, "turn": 0}
@@ -336,7 +336,7 @@ def test_engine_evictions_use_the_installed_policy(tmp_path, policy):
 
 
 @pytest.mark.engine
-@pytest.mark.parametrize("policy", ["lru", "lfu", "fifo"])
+@pytest.mark.parametrize("policy", ["lru", "lfu", "fifo", "ward"])
 def test_engine_tracker_matches_allocator_under_preemption(tmp_path, policy):
     """Multi-turn conversations, all turns of a round sent at once, into a
     cache so small that vLLM preempts requests. Afterwards the blocks the
