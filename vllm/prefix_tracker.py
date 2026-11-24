@@ -14,14 +14,15 @@ Everything is appended to a JSONL file (one compact event per line) so the
 numbers survive however the server process is stopped. Event types:
 
     {"e":"meta","block_size":16,"t":...}
-    {"e":"r","t","id","conv","turn","plen","cached","nb","hb","live"}
+    {"e":"r","t","id","conv","turn","plen","cached","nb","hb","live"[,"w"]}
         one per request, at its first prefill step. cached = tokens served
         from the prefix cache, nb = full prompt blocks, hb = hit blocks,
-        live = number of cached blocks currently tracked (cache occupancy).
-    {"e":"c","t","l","i","k"[,"x":1]}
+        live = number of cached blocks currently tracked (cache occupancy),
+        w = workload tag of the trace entry (M3, only when present).
+    {"e":"c","t","l","i","k"[,"x":1][,"w"]}
         block lifetime `l` created at block index `i` of a sequence of
         conversation `k` (x=1: implicit, the allocator hit a block the tracker
-        had not seen).
+        had not seen; w = workload of the creating request).
     {"e":"h","t","l","i","g","s"}
         hit on lifetime `l`; g = seconds since the previous access of that
         block (creation or previous hit); s = 1 if the requester belongs to
@@ -34,7 +35,7 @@ import atexit
 import json
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 HashFn = Callable[[bool, Optional[int], List[int]], int]
 
@@ -70,9 +71,9 @@ class PrefixCacheTracker:
         self.live: Dict[int, _Life] = {}
         self._next_lid = 0
         self._seen: Set[str] = set()
-        # request_id -> {seq_id: (prev block hash, #registered blocks, conv)}
-        self._chain: Dict[str, Dict[int, Tuple[Optional[int], int,
-                                               int]]] = {}
+        # request_id -> {seq_id: (prev block hash, #registered blocks, conv,
+        #                         workload)}
+        self._chain: Dict[str, Dict[int, tuple]] = {}
         self.stats: Dict[str, int] = dict(requests=0,
                                           prompt_tokens=0,
                                           cached_tokens=0,
@@ -131,7 +132,7 @@ class PrefixCacheTracker:
     # ------------------------------------------------------ block lifetimes
 
     def _create(self, h: int, now: float, idx: int, conv: int,
-                implicit: bool = False) -> _Life:
+                implicit: bool = False, wl: Optional[str] = None) -> _Life:
         life = _Life(self._next_lid, now, conv)
         self._next_lid += 1
         self.live[h] = life
@@ -140,6 +141,8 @@ class PrefixCacheTracker:
                                "k": conv}
         if implicit:
             rec["x"] = 1
+        if wl is not None:
+            rec["w"] = wl
         self._emit(rec)
         return life
 
@@ -190,6 +193,7 @@ class PrefixCacheTracker:
         meta = meta or {}
         conv = int(meta.get("conv_id", -1))
         turn = int(meta.get("turn", -1))
+        wl = meta.get("workload")
         # get_token_ids() = prompt + tokens generated before a preemption.
         tokens = list(first.get_token_ids())
         bs = self.block_size
@@ -205,14 +209,15 @@ class PrefixCacheTracker:
                     if life is None:
                         # The allocator hit a block we never saw created.
                         self.stats["untracked_hits"] += 1
-                        life = self._create(h, now, i, conv, implicit=True)
+                        life = self._create(h, now, i, conv, implicit=True,
+                                            wl=wl)
                     self._hit(life, now, i, conv, recompute)
                 elif life is None:
-                    self._create(h, now, i, conv)
+                    self._create(h, now, i, conv, wl=wl)
                 prev = h
             chain = self._chain.setdefault(request_id, {})
             for seq_id in seq_datas:
-                chain[seq_id] = (prev, n_full, conv)
+                chain[seq_id] = (prev, n_full, conv, wl)
 
         if recompute:
             self.stats["recomputes"] += 1
@@ -221,9 +226,12 @@ class PrefixCacheTracker:
         self.stats["requests"] += 1
         self.stats["prompt_tokens"] += plen
         self.stats["cached_tokens"] += hit_blocks * bs
-        self._emit({"e": "r", "t": now, "id": request_id, "conv": conv,
-                    "turn": turn, "plen": plen, "cached": hit_blocks * bs,
-                    "nb": n_full, "hb": hit_blocks, "live": len(self.live)})
+        rec = {"e": "r", "t": now, "id": request_id, "conv": conv,
+               "turn": turn, "plen": plen, "cached": hit_blocks * bs,
+               "nb": n_full, "hb": hit_blocks, "live": len(self.live)}
+        if wl is not None:
+            rec["w"] = wl
+        self._emit(rec)
 
     def on_decode_step(self, request_id: str, seq_id: int, seq_data: Any,
                        now: float) -> None:
@@ -247,7 +255,7 @@ class PrefixCacheTracker:
         if total % bs:
             return
         k = total // bs - 1
-        prev, n_reg, conv = state
+        prev, n_reg, conv, wl = state
         if n_reg == k + 1:
             return  # already registered
         # get_token_ids() returns vLLM's list without copying; only slice it.
@@ -258,8 +266,8 @@ class PrefixCacheTracker:
                 prev = self._hash(prev, all_tokens[j * bs:(j + 1) * bs])
         h = self._hash(prev, all_tokens[k * bs:])
         if h not in self.live:
-            self._create(h, now, k, conv)
-        self._chain[request_id][seq_id] = (h, k + 1, conv)
+            self._create(h, now, k, conv, wl=wl)
+        self._chain[request_id][seq_id] = (h, k + 1, conv, wl)
 
     def free_requests(self, request_ids: Sequence[str]) -> None:
         for rid in request_ids:

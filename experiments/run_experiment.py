@@ -133,7 +133,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         results = __import__("asyncio").run(
             client_simulator.replay(url, args.model, args.workload,
                                     args.rate * s, args.think_mean / s,
-                                    args.seed, args.max_conversations))
+                                    args.seed, args.max_conversations,
+                                    time_scale=s))
         results.sort(key=lambda r: r["t_send"])
         with open(os.path.join(args.out, "client.jsonl"), "w") as f:
             for r in results:

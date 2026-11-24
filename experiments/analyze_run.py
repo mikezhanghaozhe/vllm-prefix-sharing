@@ -79,6 +79,9 @@ def derive(run: Dict[str, Any]) -> Dict[str, Any]:
     d["hb"] = np.array([r["hb"] for r in req])
     d["live"] = np.array([r["live"] for r in req])
     d["t_req"] = np.array([r["t"] for r in req])
+    # M3: workload of each request, and of the request that created each
+    # block (hits are attributed to the block's workload).
+    d["wl_req"] = np.array([r.get("w") or "-" for r in req])
 
     # Hits flagged "p" come from re-prefilling a preempted request over its
     # own blocks; they are not sharing between requests, so leave them out.
@@ -87,6 +90,9 @@ def derive(run: Dict[str, Any]) -> Dict[str, Any]:
     hits = Counter(h["l"] for h in ev["h"])
     lids = [c["l"] for c in ev["c"]]
     d["hits_per_block"] = np.array([hits.get(l, 0) for l in lids])
+    wl_of = {c["l"]: c.get("w") or "-" for c in ev["c"]}
+    d["wl_block"] = np.array([wl_of[l] for l in lids])
+    d["wl_hit"] = np.array([wl_of.get(h["l"], "-") for h in ev["h"]])
     d["gaps"] = np.array([h["g"] for h in ev["h"]]) * S
     d["same_conv"] = np.array([h["s"] for h in ev["h"]])
     d["n_evictions"] = len(ev["e"])
@@ -95,6 +101,8 @@ def derive(run: Dict[str, Any]) -> Dict[str, Any]:
 
     ok = [c for c in run["client"] if c["status"] == 200]
     d["ttft"] = np.array([c["ttft"] for c in ok if c["ttft"] is not None]) * S
+    d["wl_ttft"] = np.array([c.get("workload") or "-" for c in ok
+                             if c["ttft"] is not None])
     d["e2e"] = np.array([c["e2e"] for c in ok]) * S
     d["n_client"] = len(run["client"])
     d["n_ok"] = len(ok)
@@ -162,7 +170,37 @@ def summarize_run(run_dir: str) -> Dict[str, Any]:
         "tracker_evict_unknown": run["end"].get("evict_unknown"),
         "tracker_recomputes": run["end"].get("recomputes"),
     }
+    s["by_workload"] = by_workload(d)
     return s
+
+
+def by_workload(d: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Per-workload metrics (M3). Runs without workload tags get one '-'
+    entry equal to the whole run."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for w in sorted(set(d["wl_req"].tolist())):
+        m = d["wl_req"] == w
+        mb = d["wl_block"] == w
+        mh = d["wl_hit"] == w
+        mt = d["wl_ttft"] == w
+        hpb = d["hits_per_block"][mb]
+        out[w] = {
+            "n_requests": int(m.sum()),
+            "prompt_tokens": float(d["plen"][m].sum()),
+            "token_hit_rate": float(d["cached"][m].sum() /
+                                    max(d["plen"][m].sum(), 1)),
+            "mean_request_hit_fraction": _mean(d["frac"][m]),
+            "blocks_created": int(mb.sum()),
+            "frac_blocks_never_hit": _mean((hpb == 0).astype(float)),
+            "mean_hits_per_block": _mean(hpb.astype(float)),
+            "gap_p50": _q(d["gaps"][mh], 0.5),
+            "gap_p90": _q(d["gaps"][mh], 0.9),
+            "frac_hits_same_conversation": _mean(
+                d["same_conv"][mh].astype(float)),
+            "ttft_mean": _mean(d["ttft"][mt]),
+            "ttft_p50": _q(d["ttft"][mt], 0.5),
+        }
+    return out
 
 
 # ------------------------------------------------------------------- plots

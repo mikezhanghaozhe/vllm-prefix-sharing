@@ -203,3 +203,9 @@ benchmarks/*.json
 # Linting
 actionlint
 shellcheck*/
+
+# Milestone 3 generated workloads, run outputs and figures
+/data/
+/results/
+/figures/
+m3_*.log

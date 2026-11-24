@@ -12,6 +12,14 @@ Timing
     Exponential(think_mean) "user thinking / typing" delay.
   * If a workload entry carries "arrival_time" (seconds) for turn 0, that value
     is used instead of the Poisson draw (for traces that have timestamps).
+  * M3 per-request timing (written by the M3 workload builders):
+      "delay"         wait exactly this long after the previous response
+                      (CC-Bench: the session's real tool / user time)
+      "think_mean"    wait Exponential(think_mean) instead of the global
+                      think time (AgentBank: environment latency)
+      "arrival_time"  on a later turn: also not before this absolute time
+                      (Bailian: real timestamps)
+    time_scale divides all of these, like the global rate / think time.
 
 Prompts
   The workload already contains chat-template-formatted token ids (see
@@ -34,10 +42,16 @@ import aiohttp
 
 def load_workload(path: str) -> Dict[int, List[Dict[str, Any]]]:
     convs: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    # json creates a new int object per token; share one object per token
+    # id so long agent / coding workloads fit in memory.
+    intern: Dict[int, int] = {}
     with open(path) as f:
         for line in f:
             if line.strip():
                 r = json.loads(line)
+                for key in ("prompt_token_ids", "response_token_ids"):
+                    if key in r:
+                        r[key] = [intern.setdefault(t, t) for t in r[key]]
                 convs[r["conv_id"]].append(r)
     for turns in convs.values():
         turns.sort(key=lambda r: r["turn"])
@@ -45,13 +59,15 @@ def load_workload(path: str) -> Dict[int, List[Dict[str, Any]]]:
 
 
 def arrival_times(conv_ids: List[int], rate: float, rng: random.Random,
-                  convs: Dict[int, List[Dict[str, Any]]]) -> Dict[int, float]:
+                  convs: Dict[int, List[Dict[str, Any]]],
+                  time_scale: float = 1.0) -> Dict[int, float]:
     """Poisson process over conversations (or the trace's own timestamps)."""
     times: Dict[int, float] = {}
     t = 0.0
     for cid in conv_ids:
         t += rng.expovariate(rate)
-        times[cid] = convs[cid][0].get("arrival_time", t)
+        at = convs[cid][0].get("arrival_time")
+        times[cid] = t if at is None else at / time_scale
     return times
 
 
@@ -70,6 +86,7 @@ async def send_request(session: aiohttp.ClientSession, url: str, model: str,
     }
     rec: Dict[str, Any] = {
         "conv_id": req["conv_id"], "turn": req["turn"],
+        "workload": req.get("workload"),
         "t_send": time.time(), "prompt_len": len(req["prompt_token_ids"]),
         "expected_out": expected, "ttft": None, "e2e": None,
         "completion_tokens": None, "status": None, "error": None,
@@ -100,26 +117,45 @@ async def send_request(session: aiohttp.ClientSession, url: str, model: str,
     return rec
 
 
+def gap_before(req: Dict[str, Any], think_mean: float, rng: random.Random,
+               time_scale: float = 1.0) -> float:
+    """Seconds to wait between the previous turn's response and `req`.
+    think_mean is the global think time, already divided by time_scale."""
+    if "delay" in req:
+        return max(0.0, float(req["delay"])) / time_scale
+    mean = (float(req["think_mean"]) / time_scale
+            if "think_mean" in req else think_mean)
+    return rng.expovariate(1.0 / mean) if mean > 0 else 0.0
+
+
 async def run_conversation(session, url, model, turns, start_at: float,
                            think_mean: float, rng: random.Random, t0: float,
-                           results: List[Dict[str, Any]]) -> None:
+                           results: List[Dict[str, Any]],
+                           time_scale: float = 1.0) -> None:
     await asyncio.sleep(max(0.0, t0 + start_at - time.perf_counter()))
     for i, req in enumerate(turns):
+        if i:
+            wait = gap_before(req, think_mean, rng, time_scale)
+            if "arrival_time" in req:  # not before the trace's own time
+                wait = max(wait, t0 + req["arrival_time"] / time_scale -
+                           time.perf_counter())
+            if wait > 0:
+                await asyncio.sleep(wait)
         rec = await send_request(session, url, model, req, t0)
         results.append(rec)
         if rec["status"] != 200:
             return  # the next turn's context would be wrong; stop here
-        if i + 1 < len(turns) and think_mean > 0:
-            await asyncio.sleep(rng.expovariate(1.0 / think_mean))
 
 
 async def replay(url: str, model: str, workload: str, rate: float,
-                 think_mean: float, seed: int, max_conversations: Optional[int]
-                 ) -> List[Dict[str, Any]]:
+                 think_mean: float, seed: int, max_conversations: Optional[int],
+                 time_scale: float = 1.0) -> List[Dict[str, Any]]:
+    """rate and think_mean are used as given (callers scale them);
+    time_scale divides the per-request times stored in the workload."""
     rng = random.Random(seed)
     convs = load_workload(workload)
     conv_ids = sorted(convs)[:max_conversations]
-    starts = arrival_times(conv_ids, rate, rng, convs)
+    starts = arrival_times(conv_ids, rate, rng, convs, time_scale)
     results: List[Dict[str, Any]] = []
     connector = aiohttp.TCPConnector(limit=0)
     timeout = aiohttp.ClientTimeout(total=None)
@@ -129,7 +165,7 @@ async def replay(url: str, model: str, workload: str, rate: float,
         await asyncio.gather(*[
             run_conversation(session, url, model, convs[cid], starts[cid],
                              think_mean, random.Random(rng.random()), t0,
-                             results) for cid in conv_ids
+                             results, time_scale) for cid in conv_ids
         ])
     return results
 

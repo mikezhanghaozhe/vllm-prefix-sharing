@@ -29,7 +29,8 @@ from vllm.transformers_utils.tokenizer import AnyTokenizer
 
 logger = init_logger(__name__)
 
-_META_KEYS = ("conv_id", "turn")
+# "workload" (M3) tags the entry with its workload type.
+_META_KEYS = ("conv_id", "turn", "workload")
 
 
 class _Response(list):
@@ -72,11 +73,19 @@ class Simulator:
 
     def load_trace(self, path: str) -> None:
         start = time.time()
+        # One int object per token id instead of one per occurrence keeps
+        # long agent / coding traces (tens of millions of tokens) in memory.
+        intern: Dict[int, int] = {}
         with open(path) as f:
             for line in f:
                 line = line.strip()
                 if line:
-                    self.add_trace_entry(json.loads(line))
+                    entry = json.loads(line)
+                    for key in ("prompt_token_ids", "response_token_ids"):
+                        if key in entry:
+                            entry[key] = [intern.setdefault(t, t)
+                                          for t in entry[key]]
+                    self.add_trace_entry(entry)
         logger.info("Simulator loaded %d trace entries from %s in %.2fs",
                     self.num_trace_entries, path,
                     time.time() - start)
@@ -120,7 +129,12 @@ class Simulator:
             queue = deque()
         for key in keys:
             self._by_tokens[key] = queue
-        self._by_text.setdefault(self._text_key(prompt_variants[0]), queue)
+        # The decoded-text fallback covers tokenization differences of text
+        # entries. Token-id entries are sent as exactly those ids, so long
+        # ones (M3 agent / coding traces) skip the costly decode.
+        if "prompt_token_ids" not in entry or len(prompt_variants[0]) <= 4096:
+            self._by_text.setdefault(self._text_key(prompt_variants[0]),
+                                     queue)
         queue.append(response)
         self.num_trace_entries += 1
 
