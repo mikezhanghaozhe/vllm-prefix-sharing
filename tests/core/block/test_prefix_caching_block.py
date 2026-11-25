@@ -7,11 +7,12 @@ import pytest
 
 from tests.core.utils import create_dummy_lora_sequence, create_dummy_sequence
 from vllm.core.block.cpu_gpu_block_allocator import CpuGpuBlockAllocator
+from vllm.core.evictor import EvictionPolicy
 from vllm.core.block.interfaces import Block, BlockAllocator
 from vllm.core.block.prefix_caching_block import (ComputedBlocksTracker,
                                                   PrefixCachingBlock,
                                                   PrefixCachingBlockAllocator)
-from vllm.sequence import Logprob
+from vllm.sequence import Logprob, SequenceStatus
 from vllm.utils import Device
 
 
@@ -797,6 +798,49 @@ class TestPrefixCachingBlockAllocator:
         assert len(cached_blocks) == len(blocks_seq1) - num_evicted_blocks
 
     @staticmethod
+    def test_prefix_lookup_stops_at_fifo_eviction_gap():
+        allocator = PrefixCachingBlockAllocator(
+            num_blocks=4, block_size=4, eviction_policy=EvictionPolicy.FIFO)
+        chain = TestPrefixCachingBlockAllocator.create_immutable_chain
+        blocks = chain(4, list(range(16)), allocator)
+        hashes = [block.content_hash for block in blocks]
+        allocator.mark_blocks_as_computed([])
+        for block in blocks:
+            allocator.free(block)
+
+        chain(4, list(range(16, 20)), allocator)
+        assert hashes[0] not in allocator._cached_blocks
+        assert hashes[1] in allocator._cached_blocks
+        assert allocator.find_cached_blocks_prefix(hashes) == []
+
+    @staticmethod
+    def test_lfu_counts_only_computed_prefix_hits(monkeypatch):
+        monkeypatch.delenv("VLLM_PREFIX_EVICTION_POLICY", raising=False)
+        allocator = PrefixCachingBlockAllocator(
+            num_blocks=2, block_size=4, eviction_policy=EvictionPolicy.LFU)
+        tokens = [[0, 1, 2, 3], [4, 5, 6, 7]]
+        blocks = allocator.allocate_immutable_blocks(None, tokens)
+        allocator.mark_blocks_as_computed([])
+        for block in blocks:
+            allocator.free(block)
+
+        blocks = allocator.allocate_immutable_blocks(None, tokens)
+        first_id, second_id = [block.block_id for block in blocks]
+        assert allocator.evictor.ranks[first_id][0] == 1
+        assert allocator.evictor.ranks[second_id][0] == 1
+        for block in blocks:
+            allocator.free(block)
+
+        # LFU breaks the tie by admission order and evicts the first block.
+        temporary = allocator.allocate_mutable_block(None)
+        assert temporary.block_id == first_id
+        allocator.free(temporary)
+
+        blocks = allocator.allocate_immutable_blocks(None, tokens)
+        assert blocks[1].block_id == second_id
+        assert allocator.evictor.ranks[second_id][0] == 1
+
+    @staticmethod
     def create_immutable_chain(
         block_size: int,
         token_ids: List[int],
@@ -866,7 +910,14 @@ class TestComputedBlocksTracker:
         mock_allocator.find_cached_blocks_prefix.return_value = [
             None
         ]  # 1 block cached.
-        # Result is cached for prefill sequence.
+        # A waiting request sees newly cached blocks and evictions.
+        assert tracker.get_num_cached_tokens(seq1) == 4
+        mock_allocator.find_cached_blocks_prefix.return_value = []
+        assert tracker.get_num_cached_tokens(seq1) == 0
+
+        # An already-running prefill keeps its original count.
+        seq1.status = SequenceStatus.RUNNING
+        mock_allocator.find_cached_blocks_prefix.return_value = [None]
         assert tracker.get_num_cached_tokens(seq1) == 0
 
         # Mark the sequence as non-prefill.

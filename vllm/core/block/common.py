@@ -1,5 +1,9 @@
+import json
+import os
+import time
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Deque, Dict, Iterable, List, Optional, Protocol, Tuple
 
 from vllm.core.block.interfaces import Block, BlockAllocator
@@ -365,3 +369,15 @@ def get_all_blocks_recursively(last_block: Block) -> List[Block]:
     all_blocks: List[Block] = []
     recurse(last_block, all_blocks)
     return all_blocks
+
+
+@lru_cache(maxsize=1)
+def _open_log(path):
+    return open(path, "a", buffering=1, encoding="utf-8")
+
+
+def record_cache_event(event, **fields):
+    path = os.environ.get("VLLM_PREFIX_EXPERIMENT_LOG")
+    if path:
+        row = dict(event=event, time_s=time.monotonic(), **fields)
+        _open_log(path).write(json.dumps(row) + "\n")

@@ -1,18 +1,19 @@
 """Token blocks."""
-import sys
-from bisect import bisect_left
+import os
 from os.path import commonprefix
-from typing import (Callable, Dict, FrozenSet, Iterable, List, Optional, Set,
+from typing import (Dict, FrozenSet, Iterable, List, Optional, Set,
                     Tuple)
 
 from vllm.core.block.common import (CacheMetricData, CopyOnWriteTracker,
-                                    get_all_blocks_recursively)
+                                    get_all_blocks_recursively,
+                                    record_cache_event)
 from vllm.core.block.interfaces import (Block, BlockAllocator, BlockId, Device,
                                         DeviceAwareBlockAllocator)
 from vllm.core.block.naive_block import (BlockPool, NaiveBlock,
                                          NaiveBlockAllocator)
-from vllm.core.evictor import EvictionPolicy, Evictor, make_evictor
-from vllm.sequence import Sequence
+from vllm.core.evictor import (EvictionPolicy, Evictor, RankedEvictor,
+                               make_evictor)
+from vllm.sequence import Sequence, SequenceStatus
 
 PrefixHash = int
 
@@ -105,6 +106,9 @@ class PrefixCachingBlockAllocator(BlockAllocator):
 
         # Evitor used to maintain how we want to handle those computed blocks
         # if we find memory pressure is high.
+        policy_override = os.environ.get("VLLM_PREFIX_EVICTION_POLICY")
+        if policy_override:
+            eviction_policy = EvictionPolicy[policy_override.upper()]
         self.evictor: Evictor = make_evictor(eviction_policy)
 
         # We share the refcounter between allocators. This allows us to promote
@@ -188,12 +192,21 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             extra_hash: Optional[int] = None,
             device: Optional[Device] = None) -> List[Block]:
         blocks = []
+        block = prev_block
         for token_ids in block_token_ids:
-            prev_block = self.allocate_immutable_block(prev_block=prev_block,
-                                                       token_ids=token_ids,
-                                                       device=device,
-                                                       extra_hash=extra_hash)
-            blocks.append(prev_block)
+            block = self.allocate_immutable_block(
+                block, token_ids, extra_hash=extra_hash, device=device)
+            blocks.append(block)
+
+        if (prev_block is None and isinstance(self.evictor, RankedEvictor)
+                and self.evictor.policy == EvictionPolicy.LFU):
+            # Prefill can only skip a contiguous prefix of computed blocks.
+            for block in blocks:
+                block_id = block.block_id
+                assert block_id is not None
+                if not self.block_is_computed(block_id):
+                    break
+                self.evictor.hit(block_id)
         return blocks
 
     def allocate_mutable_block(self,
@@ -325,6 +338,8 @@ class PrefixCachingBlockAllocator(BlockAllocator):
         assert _block_id == block_id
 
         self._cached_blocks.pop(content_hash_to_evict)
+        record_cache_event("evict", block_id=block_id,
+                           block_hash=content_hash_to_evict)
 
         self._refcounter.incr(block_id)
         self._track_block_id(block_id, computed=False)
@@ -459,6 +474,10 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             # because other sequences in the same batch cannot reuse
             # this block.
             self._cached_blocks[block.content_hash] = block.block_id
+            if isinstance(self.evictor, RankedEvictor):
+                self.evictor.admit(block.block_id)
+            record_cache_event("admit", block_id=block.block_id,
+                               block_hash=block.content_hash)
             # Mark this block as touched so that it can be marked as
             # computed after the entire batch of sequences are scheduled.
             self._touched_blocks.add(block.block_id)
@@ -631,45 +650,12 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             block.block_id = block_id  # Assign block_id
 
     def find_cached_blocks_prefix(self, block_hashes: List[int]) -> List[int]:
-        """
-        Given a list of block hashes, return the prefix of the block hashes that
-        are all cached.
-
-        Since a block's block hash includes the hashes of all previous blocks,
-        and we only allocate/deallocate blocks in the entire sequence, so if a
-        block is cached, then all previous blocks are also cached. With this
-        property, we can use binary search to find the prefix of cached blocks.
-
-        Args:
-            block_hashes (List[int]): The list of block hashes.
-
-        Returns:
-            List[int]: The prefix of the `block_hashes` that are cached.
-        """
-
-        def _block_is_cached(block_hash: PrefixHash) -> bool:
-            if block_hash not in self._cached_blocks:
-                return False
-
-            cached_block_id = self._cached_blocks[block_hash]
-            # We only consider the blocks that are marked as computed.
-            return self.block_is_computed(cached_block_id)
-
-        def _bisect_left(a, x, key: Callable[[PrefixHash], bool]) -> int:
-
-            # python <= 3.10 don't have the key argument
-            if sys.version_info < (3, 10):
-                a = [key(e) for e in a]
-                return bisect_left(a, x)
-            else:
-                return bisect_left(a, x, key=key)
-
-        # Look for the first block that's not cached, and returns the prefix
-        # i.e. blocks that are cached.
-        idx = _bisect_left(block_hashes,
-                           True,
-                           key=lambda x: not _block_is_cached(x))
-        return block_hashes[:idx]
+        """Return the contiguous computed prefix, stopping at the first miss."""
+        for index, block_hash in enumerate(block_hashes):
+            block_id = self._cached_blocks.get(block_hash)
+            if block_id is None or not self.block_is_computed(block_id):
+                return block_hashes[:index]
+        return block_hashes
 
 
 class PrefixCachingBlock(Block):
@@ -991,18 +977,14 @@ class ComputedBlocksTracker:
 
         # TODO(rickyx): This hack could be removed once we mark blocks as
         # computed correctly with chunked prefills.
-        if num_computed_tokens_prev is not None and seq.is_prefill():
-            # For a sequence that is still in prefill, we don't
-            # recompute the number of cached tokens.
-            # This also handles correctly chunked prefill since currently
-            # we mark blocks as computed even if the sequence is still partially
-            # prefilled. So a continuously prefilled sequence should not
-            # see its cached token count change while running.
+        if (num_computed_tokens_prev is not None and seq.is_prefill()
+                and seq.status != SequenceStatus.WAITING):
+            # Keep the original hit count across prefill chunks, since blocks
+            # can be marked computed before the whole prompt is processed.
             return num_computed_tokens_prev
 
         block_hashes = self._seq_id_to_blocks_hashes[seq.seq_id]
 
-        # This is O(logN), where N is the number of blocks.
         num_cached_blocks = len(
             self._allocator.find_cached_blocks_prefix(block_hashes))
         num_cached_tokens = num_cached_blocks * self._block_size

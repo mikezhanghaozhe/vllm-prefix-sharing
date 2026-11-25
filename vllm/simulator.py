@@ -11,6 +11,8 @@ this simulator pretends as workers (GPUs) to output the "responses".
 Trace format: one JSON object per line, either
     {"prompt": "<text>", "response": "<text>"}
     {"messages": [{"role": "user", "content": "..."}], "response": "<text>"}
+    {"request_id": "<engine ID>", "prompt_token_ids": [...],
+     "response_token_ids": [...]}
 "prompt" entries match requests to /v1/completions and "messages" entries
 match requests to /v1/chat/completions. Prompts are tokenized the same way
 those endpoints tokenize them, so a request matches its entry exactly.
@@ -48,6 +50,7 @@ class Simulator:
         #   {"cmpl-1a2b-0": [13, 1437], "cmpl-3c4d-0": [6, 7, 8]}
         # and _trace[(2, 42891)] is now empty.
         self._responses: Dict[str, List[int]] = {}
+        self._indexed_trace: Dict[str, Tuple[Tuple[int, ...], List[int]]] = {}
 
         if trace_path is not None:
             with open(trace_path) as f:
@@ -59,6 +62,14 @@ class Simulator:
     def add_trace_entry(self, entry: dict) -> None:
         """Load the provided response in memory. Initially, all responses are associated with
         the prompt token tuple. self._responses are gradually filled outside later."""
+        if "request_id" in entry:
+            request_id = entry["request_id"]
+            if request_id in self._indexed_trace:
+                raise ValueError(f"Duplicate trace request ID: {request_id}")
+            self._indexed_trace[request_id] = (
+                tuple(entry["prompt_token_ids"]), entry["response_token_ids"])
+            return
+
         if "messages" in entry:
             # /v1/chat/completions renders the chat template, then tokenizes
             # without adding special tokens again.
@@ -83,13 +94,19 @@ class Simulator:
         # When simulating the first output token, the request_id has not been
         # assigned to response. This step associates the request_id with the response.
         if response is None:
-            responses = self._trace.get(tuple(prompt_token_ids))
-            if responses:
-                response = responses.popleft()
+            indexed = self._indexed_trace.get(request_id)
+            if indexed is not None:
+                prompt, response = indexed
+                if prompt != tuple(prompt_token_ids):
+                    raise ValueError(f"Trace prompt mismatch for {request_id}")
             else:
-                logger.warning("Simulator: request %s is not in the trace.",
-                               request_id)
-                response = []
+                responses = self._trace.get(tuple(prompt_token_ids))
+                if responses:
+                    response = responses.popleft()
+                else:
+                    logger.warning("Simulator: request %s is not in the trace.",
+                                   request_id)
+                    response = []
             self._responses[request_id] = response
 
         # If we reach the end of the response, return EOS.

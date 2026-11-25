@@ -1,3 +1,5 @@
+import os
+
 from .interface import _Backend  # noqa: F401
 from .interface import CpuArchEnum, Platform, PlatformEnum
 
@@ -29,8 +31,6 @@ try:
         pynvml.nvmlShutdown()
 except Exception:
     # CUDA is supported on Jetson, but NVML may not be.
-    import os
-
     def cuda_is_jetson() -> bool:
         return os.path.isfile("/etc/nv_tegra_release") \
             or os.path.exists("/sys/class/tegra-firmware")
@@ -91,7 +91,10 @@ try:
 except Exception:
     pass
 
-if is_tpu:
+if os.environ.get("VLLM_FORCE_SIMULATOR") == "1":
+    from .simulator import SimulatorPlatform
+    current_platform = SimulatorPlatform()
+elif is_tpu:
     # people might install pytorch built with cuda but run on tpu
     # so we need to check tpu first
     from .tpu import TpuPlatform

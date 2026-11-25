@@ -9,6 +9,8 @@ from typing import Sequence as GenericSequence
 from typing import Set, Tuple, Union
 
 from vllm.config import CacheConfig, LoRAConfig, SchedulerConfig
+from vllm.core.block.common import record_cache_event
+from vllm.core.block.prefix_caching_block import PrefixCachingBlock
 from vllm.core.interfaces import AllocStatus, BlockSpaceManager
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -1350,6 +1352,26 @@ class Scheduler:
                 assert len(seqs) == 1
                 num_computed_tokens = seqs[0].data.get_num_computed_tokens()
                 is_first_prefill = num_computed_tokens == 0
+                if (is_first_prefill and not seqs[0].data.get_output_len()
+                        and os.environ.get("VLLM_PREFIX_EXPERIMENT_LOG")):
+                    seq = seqs[0]
+                    prompt_ids = seq.data.get_prompt_token_ids()
+                    block_size = self.cache_config.block_size
+                    block_hash = None
+                    hits = []
+                    for index, block_id in enumerate(common_computed_block_nums):
+                        start = index * block_size
+                        block_hash = PrefixCachingBlock.hash_block_tokens(
+                            is_first_block=index == 0,
+                            prev_block_hash=block_hash,
+                            cur_block_token_ids=prompt_ids[start:start + block_size],
+                            extra_hash=seq.extra_hash(),
+                        )
+                        hits.append((block_id, block_hash))
+                    record_cache_event(
+                        "prefill", request_id=seq_group.request_id,
+                        prompt_tokens=len(prompt_ids), block_size=block_size,
+                        hits=hits)
                 # In the next iteration, all prompt tokens are not computed.
                 # It means the prefill is chunked, and we don't need sampling.
                 # NOTE: We use get_len instead of get_prompt_len because when

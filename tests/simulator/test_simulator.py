@@ -308,3 +308,39 @@ def test_server_completion_streaming(server):
         if line.startswith(b"data: ") and line != b"data: [DONE]":
             text += json.loads(line[6:])["choices"][0]["text"]
     assert text == " jumps over the lazy dog."
+
+
+@pytest.mark.parametrize("suffix, skipped", [([102], 32), ([], 31)])
+def test_online_replay_reports_exact_shared_prefix(tmp_path, suffix, skipped):
+    import asyncio
+
+    from milestone2.analyze import measure
+    from milestone2.run import run_case
+
+    shared = [100] * 32
+    turns = [
+        {"request_id": "m2-first", "prompt_token_ids": shared + [101],
+         "response_token_ids": [110]},
+        {"request_id": "m2-second", "prompt_token_ids": shared + suffix,
+         "response_token_ids": [111]},
+    ]
+    trace = {
+        "model": MODEL, "context": 128,
+        "conversations": [{"source_index": 0, "source_id": "shared-prefix",
+                           "arrival_s": 0, "turns": turns}],
+    }
+    path = tmp_path / "online-prefix"
+    asyncio.run(run_case(path, trace, "multi", 0.0625, 16, "LRU"))
+    requests = json.loads((path / "requests.json").read_text())
+    events = [json.loads(line) for line in
+              (path / "cache.jsonl").read_text().splitlines()]
+    rows, blocks, _, evictions = measure(requests, events)
+    assert [row["cached_tokens"] for row in rows] == [0, skipped]
+    assert rows[1]["hit_fraction"] == skipped / (32 + len(suffix))
+    assert evictions == 0
+    assert sorted(block["hits"] for block in blocks) == [1, 1]
+    prefills = [event for event in events if event["event"] == "prefill"]
+    admissions = [(event["block_id"], event["block_hash"])
+                  for event in events if event["event"] == "admit"
+                  and event["time_s"] <= prefills[0]["time_s"]]
+    assert [tuple(hit) for hit in prefills[1]["hits"]] == admissions

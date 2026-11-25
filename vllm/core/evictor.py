@@ -9,6 +9,8 @@ class EvictionPolicy(enum.Enum):
        Evictor subclass.
     """
     LRU = enum.auto()
+    FIFO = enum.auto()
+    LFU = enum.auto()
 
 
 class Evictor(ABC):
@@ -37,10 +39,8 @@ class Evictor(ABC):
         """Adds block to the evictor, making it a candidate for eviction"""
         pass
 
-    @abstractmethod
     def update(self, block_id: int, last_accessed: float):
-        """Update corresponding block's access time in metadata"""
-        pass
+        """Update the access time for policies that use recency."""
 
     @abstractmethod
     def remove(self, block_id: int):
@@ -147,8 +147,51 @@ class LRUEvictor(Evictor):
         return len(self.free_table)
 
 
+class RankedEvictor(Evictor):
+    """Rank free blocks by admission order or hit count with FIFO ties."""
+
+    def __init__(self, policy: EvictionPolicy):
+        self.policy = policy
+        self.candidates: Dict[int, int] = {}
+        self.ranks: Dict[int, Tuple[int, int]] = {}
+        self.next_order = 0
+
+    def admit(self, block_id: int) -> None:
+        self.ranks[block_id] = (0, self.next_order)
+        self.next_order += 1
+
+    def hit(self, block_id: int) -> None:
+        if self.policy == EvictionPolicy.LFU:
+            hits, order = self.ranks[block_id]
+            self.ranks[block_id] = (hits + 1, order)
+
+    def __contains__(self, block_id: int) -> bool:
+        return block_id in self.candidates
+
+    def evict(self) -> Tuple[int, int]:
+        if not self.candidates:
+            raise ValueError("No usable cache memory left")
+
+        block_id = min(self.candidates, key=self.ranks.__getitem__)
+        del self.ranks[block_id]
+        return block_id, self.candidates.pop(block_id)
+
+    def add(self, block_id: int, content_hash: int, num_hashed_tokens: int,
+            last_accessed: float):
+        # Only LRU uses the token count and access time passed by the allocator.
+        self.candidates[block_id] = content_hash
+
+    def remove(self, block_id: int):
+        self.candidates.pop(block_id)
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.candidates)
+
+
 def make_evictor(eviction_policy: EvictionPolicy) -> Evictor:
     if eviction_policy == EvictionPolicy.LRU:
         return LRUEvictor()
-    else:
-        raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")
+    if eviction_policy in (EvictionPolicy.FIFO, EvictionPolicy.LFU):
+        return RankedEvictor(eviction_policy)
+    raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")
