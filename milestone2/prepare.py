@@ -12,13 +12,15 @@ def clean_messages(raw_messages):
     messages = []
     for raw in raw_messages:
         role = roles.get(raw.get("from"))
-        if role == "assistant" and not messages:
+        if role == "system" or (role == "assistant" and not messages):
             continue
         expected = "assistant" if len(messages) % 2 else "user"
         value = raw.get("value")
         if role != expected or not isinstance(value, str) or not value.strip():
             return []
         messages.append({"role": role, "content": value})
+        if role == "user" and "timestamp" in raw:
+            messages[-1]["timestamp"] = raw["timestamp"]
     return messages
 
 
@@ -27,21 +29,17 @@ def prepare(records, tokenizer, count, seed, rate, context, min_pairs=1):
     indices = list(range(len(records)))
     rng.shuffle(indices)
     conversations = []
-    context_skips = system_skips = 0
-    arrival = 0.0
+    context_skips = 0
     for index in indices:
         record = records[index]
-        raw = record.get("conversations", [])
-        if any(message.get("from") == "system" for message in raw):
-            system_skips += 1
-            continue
-        messages = clean_messages(raw)
+        messages = clean_messages(record.get("conversations", []))
         if len(messages) // 2 < min_pairs:
             continue
+        chat = [{"role": m["role"], "content": m["content"]} for m in messages]
         turns = []
         for i in range(1, len(messages), 2):
             prompt = tokenizer.apply_chat_template(
-                messages[:i], tokenize=True, add_generation_prompt=True)
+                chat[:i], tokenize=True, add_generation_prompt=True)
             response = tokenizer.encode(messages[i]["content"],
                                         add_special_tokens=False)
             if not response:
@@ -54,18 +52,34 @@ def prepare(records, tokenizer, count, seed, rate, context, min_pairs=1):
                 "prompt_token_ids": prompt,
                 "response_token_ids": response,
             })
+            if "timestamp" in messages[i - 1]:
+                turns[-1]["arrival_s"] = float(messages[i - 1]["timestamp"])
         else:
-            arrival += rng.expovariate(rate)
             conversations.append({"source_index": index, "source_id": record.get("id"),
-                                  "arrival_s": arrival, "turns": turns})
+                                  "turns": turns})
             if len(conversations) == count:
                 break
     if len(conversations) != count:
         raise ValueError(f"Requested {count} conversations, found {len(conversations)} usable")
+    all_turns = [turn for conv in conversations for turn in conv["turns"]]
+    if any("arrival_s" in turn for turn in all_turns):
+        if any("arrival_s" not in turn for turn in all_turns):
+            raise ValueError("Each user turn needs a timestamp in seconds")
+        origin = min(turn["arrival_s"] for turn in all_turns)
+        for turn in all_turns:
+            turn["arrival_s"] -= origin
+    else:
+        start = 0.0
+        for conv in conversations:
+            start += rng.expovariate(rate)
+            arrival = start
+            for index, turn in enumerate(conv["turns"]):
+                if index:
+                    arrival += rng.expovariate(rate)
+                turn["arrival_s"] = arrival
     multi = sum(len(row["turns"]) > 1 for row in conversations)
     print(f"Selected {count} conversations, {multi} with follow-ups. "
-          f"Skipped during sampling: {system_skips} with system messages, "
-          f"{context_skips} over context.")
+          f"Skipped {context_skips} conversations over the {context}-token limit.")
     return conversations
 
 
@@ -77,7 +91,7 @@ def main():
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rate", type=float, default=10.0,
-                        help="Mean conversation starts per second")
+                        help="Rate for exponential start and follow-up gaps (per second)")
     parser.add_argument("--context", type=int, default=2048)
     parser.add_argument("--min-pairs", type=int, default=1)
     args = parser.parse_args()

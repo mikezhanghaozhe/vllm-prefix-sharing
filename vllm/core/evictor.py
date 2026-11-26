@@ -18,6 +18,13 @@ class Evictor(ABC):
     handle eviction of freed Blocks.
     """
 
+
+    def admit(self, block_id: int) -> None:
+        """Observe admission of a new full block."""
+
+    def hit(self, block_id: int) -> None:
+        """Observe reuse of a block by a new request."""
+
     @abstractmethod
     def __init__(self):
         pass

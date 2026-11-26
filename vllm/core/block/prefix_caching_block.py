@@ -11,8 +11,7 @@ from vllm.core.block.interfaces import (Block, BlockAllocator, BlockId, Device,
                                         DeviceAwareBlockAllocator)
 from vllm.core.block.naive_block import (BlockPool, NaiveBlock,
                                          NaiveBlockAllocator)
-from vllm.core.evictor import (EvictionPolicy, Evictor, RankedEvictor,
-                               make_evictor)
+from vllm.core.evictor import EvictionPolicy, Evictor, make_evictor
 from vllm.sequence import Sequence, SequenceStatus
 
 PrefixHash = int
@@ -197,17 +196,13 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             block = self.allocate_immutable_block(
                 block, token_ids, extra_hash=extra_hash, device=device)
             blocks.append(block)
-
-        if (prev_block is None and isinstance(self.evictor, RankedEvictor)
-                and self.evictor.policy == EvictionPolicy.LFU):
-            # Prefill can only skip a contiguous prefix of computed blocks.
-            for block in blocks:
-                block_id = block.block_id
-                assert block_id is not None
-                if not self.block_is_computed(block_id):
-                    break
-                self.evictor.hit(block_id)
         return blocks
+
+    def record_prefix_hits(self, block_ids: List[int]) -> None:
+        for block_id in block_ids:
+            if not self.block_is_computed(block_id):
+                break
+            self.evictor.hit(block_id)
 
     def allocate_mutable_block(self,
                                prev_block: Optional[Block],
@@ -474,8 +469,7 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             # because other sequences in the same batch cannot reuse
             # this block.
             self._cached_blocks[block.content_hash] = block.block_id
-            if isinstance(self.evictor, RankedEvictor):
-                self.evictor.admit(block.block_id)
+            self.evictor.admit(block.block_id)
             record_cache_event("admit", block_id=block.block_id,
                                block_hash=block.content_hash)
             # Mark this block as touched so that it can be marked as

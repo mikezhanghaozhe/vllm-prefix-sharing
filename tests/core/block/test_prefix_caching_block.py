@@ -815,29 +815,46 @@ class TestPrefixCachingBlockAllocator:
 
     @staticmethod
     def test_lfu_counts_only_computed_prefix_hits(monkeypatch):
-        monkeypatch.delenv("VLLM_PREFIX_EVICTION_POLICY", raising=False)
-        allocator = PrefixCachingBlockAllocator(
-            num_blocks=2, block_size=4, eviction_policy=EvictionPolicy.LFU)
-        tokens = [[0, 1, 2, 3], [4, 5, 6, 7]]
-        blocks = allocator.allocate_immutable_blocks(None, tokens)
-        allocator.mark_blocks_as_computed([])
-        for block in blocks:
-            allocator.free(block)
+        from tests.core.utils import create_dummy_prompt
+        from vllm.config import CacheConfig, SchedulerConfig
+        from vllm.core.scheduler import Scheduler
 
-        blocks = allocator.allocate_immutable_blocks(None, tokens)
-        first_id, second_id = [block.block_id for block in blocks]
+        monkeypatch.setenv("VLLM_PREFIX_EVICTION_POLICY", "LFU")
+        cache = CacheConfig(4, 1.0, 0, "auto", enable_prefix_caching=True)
+        cache.num_gpu_blocks, cache.num_cpu_blocks = 2, 2
+        config = SchedulerConfig("generate", max_num_batched_tokens=16,
+                                 max_num_seqs=1, max_model_len=16)
+        scheduler = Scheduler(config, cache, None)
+        allocator = scheduler.block_manager.block_allocator._allocators[Device.GPU]
+        seq, group = create_dummy_prompt("1", prompt_length=8, block_size=4)
+        scheduler.add_seq_group(group)
+        scheduler.schedule()
+        first_id, second_id = scheduler.block_manager.get_block_table(seq)
+
+        # Force recomputation before the first output token.
+        scheduler._preempt_by_recompute(scheduler.running.pop())
+        scheduler.add_seq_group(group)
+        scheduler.schedule()
+        assert allocator.evictor.ranks[first_id][0] == 0
+        assert allocator.evictor.ranks[second_id][0] == 0
+        scheduler.abort_seq_group("1")
+
+        _, other = create_dummy_prompt("2", prompt_length=8, block_size=4)
+        scheduler.add_seq_group(other)
+        scheduler.schedule()
         assert allocator.evictor.ranks[first_id][0] == 1
         assert allocator.evictor.ranks[second_id][0] == 1
-        for block in blocks:
-            allocator.free(block)
+        scheduler.abort_seq_group("2")
 
         # LFU breaks the tie by admission order and evicts the first block.
         temporary = allocator.allocate_mutable_block(None)
         assert temporary.block_id == first_id
         allocator.free(temporary)
 
-        blocks = allocator.allocate_immutable_blocks(None, tokens)
-        assert blocks[1].block_id == second_id
+        seq, other = create_dummy_prompt("3", prompt_length=8, block_size=4)
+        scheduler.add_seq_group(other)
+        scheduler.schedule()
+        assert scheduler.block_manager.get_block_table(seq)[1] == second_id
         assert allocator.evictor.ranks[second_id][0] == 1
 
     @staticmethod

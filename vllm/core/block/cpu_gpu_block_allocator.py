@@ -26,7 +26,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
         num_gpu_blocks: int,
         num_cpu_blocks: int,
         block_size: int,
-    ) -> DeviceAwareBlockAllocator:
+    ) -> "CpuGpuBlockAllocator":
         """Creates a CpuGpuBlockAllocator instance with the specified
         configuration.
 
@@ -316,6 +316,11 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
         # Prefix caching only supported on GPU.
         device = Device.GPU
         return self._allocators[device].mark_blocks_as_accessed(block_ids, now)
+
+    def record_prefix_hits(self, block_ids: List[int]) -> None:
+        allocator = self._allocators[Device.GPU]
+        if isinstance(allocator, PrefixCachingBlockAllocator):
+            allocator.record_prefix_hits(block_ids)
 
     def mark_blocks_as_computed(self, block_ids: List[int]) -> None:
         """Mark blocks as accessed, only use for prefix caching."""

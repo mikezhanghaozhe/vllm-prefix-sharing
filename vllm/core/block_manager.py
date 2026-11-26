@@ -173,6 +173,11 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         seq = waiting_seqs[0]
         block_table: BlockTable = self._allocate_sequence(seq)
         self.block_tables[seq.seq_id] = block_table
+        # A preempted request can reacquire its own blocks.
+        if (self.enable_caching
+                and seq_group.metrics.first_scheduled_time is None):
+            self.block_allocator.record_prefix_hits(
+                block_table.physical_block_ids)
 
         # Track seq
         self._last_access_blocks_tracker.add_seq(seq.seq_id)

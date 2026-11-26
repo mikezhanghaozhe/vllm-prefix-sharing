@@ -259,7 +259,7 @@ def server(tmp_path_factory):
     proc = subprocess.Popen([
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
         "--model", CHAT_MODEL, "--simulator-trace", path,
-        "--enable-prefix-caching", "--host", "127.0.0.1", "--port",
+        "--enable-prefix-caching", "--return-tokens-as-token-ids", "--host", "127.0.0.1", "--port",
         str(port)
     ])
     url = f"http://127.0.0.1:{port}"
@@ -300,14 +300,19 @@ def test_server_completion_streaming(server):
                              "model": CHAT_MODEL,
                              "prompt": "The quick brown fox",
                              "max_tokens": 50,
-                             "stream": True
+                             "stream": True, "logprobs": 0
                          },
                          stream=True)
+    token_ids = []
     text = ""
     for line in resp.iter_lines():
         if line.startswith(b"data: ") and line != b"data: [DONE]":
-            text += json.loads(line[6:])["choices"][0]["text"]
+            choice = json.loads(line[6:])["choices"][0]
+            text += choice["text"]
+            token_ids.extend(int(t.removeprefix("token_id:"))
+                             for t in choice["logprobs"]["tokens"])
     assert text == " jumps over the lazy dog."
+    assert token_ids == get_tokenizer(CHAT_MODEL).encode(text, add_special_tokens=False)
 
 
 @pytest.mark.parametrize("suffix, skipped", [([102], 32), ([], 31)])
@@ -324,10 +329,12 @@ def test_online_replay_reports_exact_shared_prefix(tmp_path, suffix, skipped):
         {"request_id": "m2-second", "prompt_token_ids": shared + suffix,
          "response_token_ids": [111]},
     ]
+    for turn in turns:
+        turn["arrival_s"] = 0
     trace = {
         "model": MODEL, "context": 128,
         "conversations": [{"source_index": 0, "source_id": "shared-prefix",
-                           "arrival_s": 0, "turns": turns}],
+                           "turns": turns}],
     }
     path = tmp_path / "online-prefix"
     asyncio.run(run_case(path, trace, "multi", 0.0625, 16, "LRU"))

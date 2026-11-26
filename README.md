@@ -68,12 +68,24 @@ python milestone2/prepare.py ShareGPT_V3_unfiltered_cleaned_split.json sharegpt-
 
 The prepared trace uses the Qwen2.5-0.5B-Instruct chat template. Both workloads
 use the same conversations and conversation start times. Single-turn replay
-sends only the first turn. Multi-turn replay sends each follow-up as soon as
-the preceding response finishes streaming. Conversation starts are sampled
-at an average of 10 per second.
+sends only the first turn. Each turn has a scheduled time in seconds. For
+ShareGPT, start times and gaps between scheduled turns use exponential samples
+with mean 1 / rate. A follow-up also waits for the preceding response to finish.
+User messages with numeric `timestamp` values in seconds use their recorded
+offsets from the earliest selected turn. Regenerate older prepared traces.
+
+Check one real conversation before running the sweep:
+
+```bash
+python milestone2/check_conversation.py sharegpt-trace.json m2-sanity
+```
+
+The warm run checks the physical block IDs and hashes shared by two turns,
+including blocks filled during decoding. The tiny run inserts an unrelated
+request that evicts those blocks. Inspect the two `cache.jsonl` files.
 
 Run the experiments and analyze the results. The runner starts a fresh local
-server for each case and checks the streamed token IDs against the trace.
+server for each case and checks the completion reason and reported output length.
 
 ```bash
 python milestone2/run.py sharegpt-trace.json m2-results

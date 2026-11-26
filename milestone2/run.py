@@ -17,21 +17,21 @@ async def replay(client, model, conversations, workload):
     start = loop.time()
 
     async def conversation(record):
-        await asyncio.sleep(max(0, start + record["arrival_s"] - loop.time()))
         turns = record["turns"][:1] if workload == "single" else record["turns"]
         completed = []
         for index, turn in enumerate(turns):
+            await asyncio.sleep(max(0, start + turn["arrival_s"] - loop.time()))
             request_id = turn["request_id"]
             sent_s = loop.time() - start
             expected = turn["response_token_ids"]
-            actual = []
+            completion_tokens = None
             done = False
             finish_reason = None
             async with client.stream(
                 "POST", "/v1/completions", headers={"X-Request-Id": request_id},
                 json={"model": model, "prompt": turn["prompt_token_ids"],
                       "max_tokens": len(expected), "ignore_eos": True,
-                      "stream": True, "logprobs": 0},
+                      "stream": True, "stream_options": {"include_usage": True}},
             ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -43,11 +43,11 @@ async def replay(client, model, conversations, workload):
                     chunk = json.loads(line[6:])
                     if "error" in chunk:
                         raise RuntimeError(chunk["error"])
+                    if chunk.get("usage"):
+                        completion_tokens = chunk["usage"]["completion_tokens"]
                     for choice in chunk["choices"]:
-                        actual.extend(int(token.removeprefix("token_id:"))
-                                      for token in choice["logprobs"]["tokens"])
                         finish_reason = choice["finish_reason"] or finish_reason
-            if not done or finish_reason != "length" or actual != expected:
+            if not done or finish_reason != "length" or completion_tokens != len(expected):
                 raise RuntimeError(f"Incomplete or incorrect replay for {request_id}")
             completed.append({
                 "request_id": f"cmpl-{request_id}-0",
@@ -55,7 +55,7 @@ async def replay(client, model, conversations, workload):
                 "source_id": record["source_id"], "turn": index,
                 "workload": workload, "sent_s": sent_s,
                 "finished_s": loop.time() - start,
-                "response_tokens": len(actual),
+                "response_tokens": completion_tokens,
             })
         return completed
 
@@ -83,7 +83,7 @@ async def wait_until_ready(client, server):
     raise TimeoutError("Server startup exceeded five minutes")
 
 
-async def run_case(path, trace, workload, memory, block_size, policy):
+async def run_case(path, trace, workload, memory, block_size, policy, *, num_blocks=None):
     path.mkdir(parents=True)
     trace_path = path / "trace.jsonl"
     with trace_path.open("w", encoding="utf-8") as handle:
@@ -105,12 +105,14 @@ async def run_case(path, trace, workload, memory, block_size, policy):
         "--model", trace["model"], "--max-model-len", str(trace["context"]),
         "--simulator-trace", str(trace_path.resolve()),
         "--simulator-kv-cache-memory-gb", str(memory), "--block-size", str(block_size),
-        "--enable-prefix-caching", "--return-tokens-as-token-ids",
+        "--enable-prefix-caching",
     ]
+    if num_blocks is not None:
+        server_args.extend(["--num-gpu-blocks-override", str(num_blocks)])
     (path / "config.json").write_text(json.dumps(
         {**{key: value for key, value in trace.items() if key != "conversations"},
          "workload": workload, "memory_gib": memory, "block_size": block_size,
-         "policy": policy}, indent=2), encoding="utf-8")
+         "policy": policy, **({"num_gpu_blocks": num_blocks} if num_blocks is not None else {})}, indent=2), encoding="utf-8")
     with (path / "server.log").open("w", encoding="utf-8") as log:
         server = subprocess.Popen(server_args, env=env, stdout=log,
                                   stderr=subprocess.STDOUT)

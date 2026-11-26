@@ -110,10 +110,18 @@ def main():
     baseline = {}
     for config_path in sorted(args.output.glob("*/config.json")):
         path = config_path.parent
+        try:
+            requests = json.loads((path / "requests.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            print(f"Skipping {path.name} (missing or incomplete requests.json)")
+            continue
         config = json.loads(config_path.read_text(encoding="utf-8"))
-        requests = json.loads((path / "requests.json").read_text(encoding="utf-8"))
         with (path / "cache.jsonl").open(encoding="utf-8") as handle:
-            per_request, per_block, gaps, evictions = measure(requests, map(json.loads, handle))
+            try:
+                per_request, per_block, gaps, evictions = measure(requests, map(json.loads, handle))
+            except (KeyError, ValueError) as error:
+                print(f"Skipping {path.name} (invalid cache log: {error})")
+                continue
         write_csv(path / "request_metrics.csv", list(per_request[0]), per_request)
         write_csv(path / "block_metrics.csv", ["block_hash", "hits"], per_block)
         write_csv(path / "reuse_gaps.csv", ["block_hash", "request_id", "gap_s"], gaps)
