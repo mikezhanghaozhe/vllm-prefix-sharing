@@ -155,12 +155,16 @@ class LRUEvictor(Evictor):
 
 
 class RankedEvictor(Evictor):
-    """Rank free blocks by admission order or hit count with FIFO ties."""
+    """Rank free blocks by admission order (FIFO) or hit count (LFU).
+
+    LFU ties go to the deepest block (most hashed tokens), then admission
+    order. FIFO evicts strictly by admission order."""
 
     def __init__(self, policy: EvictionPolicy):
         self.policy = policy
         self.candidates: Dict[int, int] = {}
         self.ranks: Dict[int, Tuple[int, int]] = {}
+        self.depth: Dict[int, int] = {}
         self.next_order = 0
 
     def admit(self, block_id: int) -> None:
@@ -179,17 +183,28 @@ class RankedEvictor(Evictor):
         if not self.candidates:
             raise ValueError("No usable cache memory left")
 
-        block_id = min(self.candidates, key=self.ranks.__getitem__)
+        block_id = min(self.candidates, key=self._rank)
         del self.ranks[block_id]
+        self.depth.pop(block_id, None)
         return block_id, self.candidates.pop(block_id)
+
+    def _rank(self, block_id: int):
+        hits, order = self.ranks[block_id]
+        if self.policy == EvictionPolicy.LFU:
+            # Like LRUEvictor, evict the deepest block on ties so the rest of
+            # the prefix stays usable.
+            return (hits, -self.depth[block_id], order)
+        return (hits, order)
 
     def add(self, block_id: int, content_hash: int, num_hashed_tokens: int,
             last_accessed: float):
-        # Only LRU uses the token count and access time passed by the allocator.
+        # LFU breaks ties with the token count; only LRU uses the access time.
         self.candidates[block_id] = content_hash
+        self.depth[block_id] = num_hashed_tokens
 
     def remove(self, block_id: int):
         self.candidates.pop(block_id)
+        self.depth.pop(block_id, None)
 
     @property
     def num_blocks(self) -> int:
