@@ -11,6 +11,10 @@ from pathlib import Path
 
 import httpx
 
+# Simulated KV cache memory (GiB) for the size sweep, run with every policy.
+CACHE_SIZES_GIB = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 8.0]
+POLICIES = ["LRU", "FIFO", "LFU"]
+
 
 async def replay(client, model, conversations, workload):
     loop = asyncio.get_running_loop()
@@ -144,14 +148,11 @@ def main():
     trace = json.loads(args.trace.read_text(encoding="utf-8"))
     cases = [("baseline", 8.0, 16, "LRU")]
     if not args.baseline_only:
-        cases.extend([
-            ("small_cache", 0.0625, 16, "LRU"),
-            ("medium_cache", 0.125, 16, "LRU"),
-            ("block_8", 8.0, 8, "LRU"),
-            ("block_32", 8.0, 32, "LRU"),
-            ("small_cache_fifo", 0.0625, 16, "FIFO"),
-            ("small_cache_lfu", 0.0625, 16, "LFU"),
-        ])
+        # "baseline" is the 8 GiB / LRU point of the size sweep.
+        cases += [(f"mem{memory}_{policy.lower()}", memory, 16, policy)
+                  for memory in CACHE_SIZES_GIB for policy in POLICIES
+                  if (memory, policy) != (8.0, "LRU")]
+        cases += [("block_8", 8.0, 8, "LRU"), ("block_32", 8.0, 32, "LRU")]
 
     async def run():
         for name, memory, block_size, policy in cases:
