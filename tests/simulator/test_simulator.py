@@ -312,8 +312,11 @@ def test_server_completion_streaming(server):
             token_ids.extend(int(t.removeprefix("token_id:"))
                              for t in choice["logprobs"]["tokens"])
     assert text == " jumps over the lazy dog."
-    assert token_ids == get_tokenizer(CHAT_MODEL).encode(text, add_special_tokens=False)
-
+    tokenizer = get_tokenizer(CHAT_MODEL)
+    assert token_ids == (
+        tokenizer.encode(text, add_special_tokens=False)
+        + [tokenizer.eos_token_id]
+    )
 
 @pytest.mark.parametrize("suffix, skipped", [([102], 32), ([], 32)])
 def test_online_replay_reports_exact_shared_prefix(tmp_path, suffix, skipped):
