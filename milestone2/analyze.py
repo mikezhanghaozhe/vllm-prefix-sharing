@@ -19,7 +19,8 @@ def measure(requests, events):
         if kind == "admit":
             block_hash = event["block_hash"]
             block = blocks.setdefault(block_hash, {"hits": 0, "last_hit": None})
-            block["last_hit"] = None
+            # The first reuse gap is measured from when the block was cached.
+            block["last_hit"] = event["time_s"]
             resident[event["block_id"]] = block_hash
         elif kind == "evict":
             evictions += 1
@@ -33,8 +34,6 @@ def measure(requests, events):
             prompt = event["prompt_tokens"]
             if cached > prompt:
                 raise ValueError(f"Invalid cached-token count for {request['request_id']}")
-            # Even on a full hit, vLLM recomputes the final prompt token.
-            cached = min(cached, prompt - 1)
             per_request.append(dict(request, prompt_tokens=prompt, cached_tokens=cached,
                                     hit_fraction=cached / prompt))
             for block_id, block_hash in hits:

@@ -315,7 +315,7 @@ def test_server_completion_streaming(server):
     assert token_ids == get_tokenizer(CHAT_MODEL).encode(text, add_special_tokens=False)
 
 
-@pytest.mark.parametrize("suffix, skipped", [([102], 32), ([], 31)])
+@pytest.mark.parametrize("suffix, skipped", [([102], 32), ([], 32)])
 def test_online_replay_reports_exact_shared_prefix(tmp_path, suffix, skipped):
     import asyncio
 
