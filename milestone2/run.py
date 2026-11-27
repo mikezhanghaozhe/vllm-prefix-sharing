@@ -24,7 +24,10 @@ async def replay(client, model, conversations, workload):
         turns = record["turns"][:1] if workload == "single" else record["turns"]
         completed = []
         for index, turn in enumerate(turns):
-            await asyncio.sleep(max(0, start + turn["arrival_s"] - loop.time()))
+            if "think_s" in turn:
+                await asyncio.sleep(turn["think_s"])
+            else:
+                await asyncio.sleep(max(0, start + turn["arrival_s"] - loop.time()))
             request_id = turn["request_id"]
             sent_s = loop.time() - start
             expected = turn["response_token_ids"]
