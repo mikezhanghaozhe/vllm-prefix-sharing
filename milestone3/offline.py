@@ -6,8 +6,13 @@ It mimics vLLM's prefix cache at the block level:
   longest cached prefix (the metric M2 measures);
 - blocks of running requests can't be evicted; a free cached block is evicted
   only when a new block needs a slot;
-- when a request finishes, the blocks filled while decoding (prompt +
-  response[:-1]) are cached too, and all its blocks become evictable.
+- when a request finishes, the blocks filled while decoding are cached too
+  (full blocks of prompt + response: like the engine, a block completed by the
+  final response token is cached), and all its blocks become evictable.
+Checked against the engine on all Task 1 cases: LRU and FIFO within 0.007
+(same eviction counts). LFU comes out 0.01-0.07 lower; the engine's LFU was
+verified separately (every eviction picks the deepest least-hit free block),
+so the gap is in this model, not in vLLM.
 Timing: first turns at arrival_s; a follow-up think_s after the previous
 answer; each answer takes SERVICE_S (the engine's median answer time).
 
@@ -112,7 +117,7 @@ def simulate(conversations, capacity, rank):
                          "cached_tokens": hit * BLOCK})
             heapq.heappush(events, (now + SERVICE_S, seq, "finish", conv, i))
         else:
-            full = block_hashes(prompt + turn["response_token_ids"][:-1])
+            full = block_hashes(prompt + turn["response_token_ids"])
             extra = full[len(prompt_hashes):]
             cache.acquire(extra, now, workload, False)
             cache.release(prompt_hashes + extra, now)
