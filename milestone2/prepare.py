@@ -138,17 +138,29 @@ def prepare(records, tokenizer, count, seed, rate, context, min_len=2):
             # Add timestamp if exists
             if "timestamp" in messages[i - 1]:
                 turns[-1]["arrival_s"] = float(messages[i - 1]["timestamp"])
+        # If all messages are valid in the loop. 
+        # It is a uncommon usage of "else" in python syntax.
         else:
             conversations.append({"source_index": index, "source_id": record.get("id"),
                                   "turns": turns})
-            if len(conversations) == count:
-                break
+
+        # Break if we get enough samples
+        if len(conversations) == count:
+            break
+
+    # Check if we get enough samples.
     if len(conversations) != count:
         raise ValueError(f"Requested {count} conversations, found {len(conversations)} usable")
+
+    # Check if all turns have timestamps.
     all_turns = [turn for conv in conversations for turn in conv["turns"]]
     if any("arrival_s" in turn for turn in all_turns):
+        # If some have a timestamp while other don't, 
+        # it does not make sense to mix them up: we raise an error.
         if any("arrival_s" not in turn for turn in all_turns):
             raise ValueError("Each user turn needs a timestamp in seconds")
+
+        # We shift all times by the earliest arrival times.
         origin = min(turn["arrival_s"] for turn in all_turns)
         for turn in all_turns:
             turn["arrival_s"] -= origin
