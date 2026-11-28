@@ -10,6 +10,7 @@ from typing import Set, Tuple, Union
 
 from vllm.config import CacheConfig, LoRAConfig, SchedulerConfig
 from vllm.core.block.common import record_cache_event
+from vllm.core.evictor import workload_of
 from vllm.core.interfaces import AllocStatus, BlockSpaceManager
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -1464,6 +1465,8 @@ class Scheduler:
         """Free finished seqs in a sequence group."""
         for seq in seq_group.get_seqs():
             if seq.is_finished():
+                self.block_manager.tag_blocks(
+                    seq, workload_of(seq_group.request_id))
                 self.free_seq(seq)
 
     def _free_finished_seq_group(self, seq_group: SequenceGroup) -> None:
@@ -1592,6 +1595,8 @@ class Scheduler:
         assert len(seqs) == 1
         for seq in seqs:
             seq.status = SequenceStatus.WAITING
+            self.block_manager.tag_blocks(seq,
+                                          workload_of(seq_group.request_id))
             self.free_seq(seq)
             seq.reset_state_for_recompute()
 

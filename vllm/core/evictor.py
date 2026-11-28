@@ -1,5 +1,9 @@
 import enum
 import heapq
+import json
+import math
+import os
+import time
 from abc import ABC, abstractmethod
 from typing import Dict, List, Tuple
 
@@ -11,6 +15,7 @@ class EvictionPolicy(enum.Enum):
     LRU = enum.auto()
     FIFO = enum.auto()
     LFU = enum.auto()
+    WORKLOAD = enum.auto()
 
 
 class Evictor(ABC):
@@ -24,6 +29,9 @@ class Evictor(ABC):
 
     def hit(self, block_id: int) -> None:
         """Observe reuse of a block by a new request."""
+
+    def tag(self, block_id: int, workload: str) -> None:
+        """Observe which workload last used a block (before it is freed)."""
 
     @abstractmethod
     def __init__(self):
@@ -211,9 +219,100 @@ class RankedEvictor(Evictor):
         return len(self.candidates)
 
 
+def workload_of(request_id: str) -> str:
+    """'cmpl-chat@12-3-0' -> 'chat'; untagged requests -> 'default'."""
+    name = request_id.removeprefix("cmpl-")
+    return name.split("@", 1)[0] if "@" in name else "default"
+
+
+class WorkloadAwareEvictor(Evictor):
+    """Per-workload LRU queues; only each queue's head is compared, so an
+    eviction costs O(#workloads). The head's probability of being reused soon
+    is p_w * exp(-idle / m_w), an exponential reuse-time model per workload
+    (as in KVCache@ATC'25), with p_w and m_w read from the JSON file named by
+    VLLM_PREFIX_WORKLOAD_PARAMS. The least likely head is evicted. Within a
+    workload the order is exactly vLLM's LRU (oldest, then deepest first), so
+    with a single workload this evictor is LRU."""
+
+    def __init__(self):
+        path = os.environ.get("VLLM_PREFIX_WORKLOAD_PARAMS")
+        self.params: Dict[str, Dict[str, float]] = {}
+        if path:
+            with open(path) as f:
+                self.params = json.load(f)
+        # Unknown workloads are kept rather than evicted first.
+        self.default = {"reuse_prob": 1.0, "mean_reuse_s": max(
+            (p["mean_reuse_s"] for p in self.params.values()), default=60.0)}
+        self.workload: Dict[int, str] = {}
+        self.free_table: Dict[int, BlockMetaData] = {}
+        self.queue_of: Dict[int, str] = {}
+        self.queues: Dict[str, list] = {}
+        self._clock = time.time  # the scheduler stamps time.time()
+
+    def tag(self, block_id: int, workload: str) -> None:
+        self.workload[block_id] = workload
+
+    def __contains__(self, block_id: int) -> bool:
+        return block_id in self.free_table
+
+    def add(self, block_id: int, content_hash: int, num_hashed_tokens: int,
+            last_accessed: float):
+        w = self.workload.get(block_id, "default")
+        self.free_table[block_id] = BlockMetaData(content_hash,
+                                                  num_hashed_tokens,
+                                                  last_accessed)
+        self.queue_of[block_id] = w
+        heapq.heappush(self.queues.setdefault(w, []),
+                       (last_accessed, -num_hashed_tokens, block_id))
+
+    def update(self, block_id: int, last_accessed: float):
+        block = self.free_table[block_id]
+        block.last_accessed = last_accessed
+        heapq.heappush(self.queues[self.queue_of[block_id]],
+                       (last_accessed, -block.num_hashed_tokens, block_id))
+
+    def remove(self, block_id: int):
+        if block_id not in self.free_table:
+            raise ValueError(
+                "Attempting to remove block that's not in the evictor")
+        self.free_table.pop(block_id)
+        self.queue_of.pop(block_id)
+
+    def evict(self) -> Tuple[int, int]:
+        if not self.free_table:
+            raise ValueError("No usable cache memory left")
+        now = self._clock()
+        best = None
+        for w, queue in self.queues.items():
+            # Drop stale entries (block reused, re-queued or updated).
+            while queue and not (queue[0][2] in self.free_table
+                                 and self.queue_of[queue[0][2]] == w
+                                 and self.free_table[queue[0][2]].last_accessed
+                                 == queue[0][0]):
+                heapq.heappop(queue)
+            if not queue:
+                continue
+            last_accessed, neg_tokens, block_id = queue[0]
+            p = self.params.get(w, self.default)
+            idle = now - last_accessed
+            key = (p["reuse_prob"] * math.exp(-idle / p["mean_reuse_s"]),
+                   -idle, neg_tokens)
+            if best is None or key < best[0]:
+                best = (key, w)
+        block_id = heapq.heappop(self.queues[best[1]])[2]
+        self.queue_of.pop(block_id)
+        return block_id, self.free_table.pop(block_id).content_hash
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.free_table)
+
+
 def make_evictor(eviction_policy: EvictionPolicy) -> Evictor:
     if eviction_policy == EvictionPolicy.LRU:
         return LRUEvictor()
     if eviction_policy in (EvictionPolicy.FIFO, EvictionPolicy.LFU):
         return RankedEvictor(eviction_policy)
+    if eviction_policy == EvictionPolicy.WORKLOAD:
+        return WorkloadAwareEvictor()
     raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")

@@ -254,6 +254,11 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         new_cows = self.block_allocator.clear_copy_on_writes()
         return new_cows
 
+    def tag_blocks(self, seq: Sequence, workload: str) -> None:
+        if self.enable_caching and seq.seq_id in self.block_tables:
+            self.block_allocator.tag_blocks(
+                self.block_tables[seq.seq_id].physical_block_ids, workload)
+
     def free(self, seq: Sequence) -> None:
         seq_id = seq.seq_id
 

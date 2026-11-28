@@ -205,6 +205,10 @@ class PrefixCachingBlockAllocator(BlockAllocator):
                 break
             self.evictor.hit(block_id)
 
+    def tag_blocks(self, block_ids: List[int], workload: str) -> None:
+        for block_id in block_ids:
+            self.evictor.tag(block_id, workload)
+
     def allocate_mutable_block(self,
                                prev_block: Optional[Block],
                                extra_hash: Optional[int] = None,
