@@ -9,10 +9,9 @@ It mimics vLLM's prefix cache at the block level:
 - when a request finishes, the blocks filled while decoding are cached too
   (full blocks of prompt + response: like the engine, a block completed by the
   final response token is cached), and all its blocks become evictable.
-Checked against the engine on all Task 1 cases: LRU and FIFO within 0.007
-(same eviction counts). LFU comes out 0.01-0.07 lower; the engine's LFU was
-verified separately (every eviction picks the deepest least-hit free block),
-so the gap is in this model, not in vLLM.
+Block hashes are computed exactly like vLLM's, so they match the engine's
+cache.jsonl. Checked against the engine on all 18 Task 1 cases (3 workloads x
+LRU/FIFO/LFU x 2 cache sizes): every mean hit fraction within 0.008.
 Timing: first turns at arrival_s; a follow-up think_s after the previous
 answer; each answer takes SERVICE_S (the engine's median answer time).
 
@@ -41,7 +40,8 @@ POLICIES = {
 def block_hashes(tokens):
     hashes, parent = [], None
     for i in range(len(tokens) // BLOCK):
-        parent = hash((parent, tuple(tokens[i * BLOCK:(i + 1) * BLOCK])))
+        # Same as PrefixCachingBlock.hash_block_tokens, so hashes match the engine's.
+        parent = hash((parent is None, parent, *tokens[i * BLOCK:(i + 1) * BLOCK], None))
         hashes.append(parent)
     return hashes
 
@@ -67,7 +67,7 @@ class Cache:
                 self.overflow += 1  # everything is in use; the engine would wait
                 return
 
-    def acquire(self, hashes, now, workload, count_hits):
+    def acquire(self, hashes, now, workload, count_hits, first_depth=1):
         hit = 0
         while hit < len(hashes) and hashes[hit] in self.blocks:
             hit += 1
@@ -76,7 +76,7 @@ class Cache:
             if b is None:
                 self.make_room()
                 b = self.blocks[h] = {"refs": 0, "hits": 0, "order": self.order,
-                                      "depth": i + 1, "version": 0, "workload": workload}
+                                      "depth": first_depth + i, "version": 0, "workload": workload}
                 self.order += 1
             elif i < hit and count_hits:
                 b["hits"] += 1
@@ -119,7 +119,7 @@ def simulate(conversations, capacity, rank):
         else:
             full = block_hashes(prompt + turn["response_token_ids"])
             extra = full[len(prompt_hashes):]
-            cache.acquire(extra, now, workload, False)
+            cache.acquire(extra, now, workload, False, len(prompt_hashes) + 1)
             cache.release(prompt_hashes + extra, now)
             cache.partial -= partial
             if i + 1 < len(conv["turns"]):
