@@ -141,5 +141,23 @@ of LRU/FIFO/LFU in each case, LeCaR3 closes 28–37% of the gap to Belady in
 3 of 4 cases. It falls short only where LFU wins (small cache, mostly API
 traffic: 0.348 vs 0.367).
 
+## Task 2 on the engine (`task2_engine/`)
+
+The finalists as vLLM evictors (`WorkloadEvictor` in `vllm/core/evictor.py`;
+`VLLM_PREFIX_EVICTION_POLICY=ONESHOT|FASTAGE|LECAR3`), 20 engine runs
+(`milestone3/run_task2.py`). Each block's workload comes from the request that
+cached it. Mean fraction of prompt prefill skipped; every overall value is
+within 0.014 of the offline prediction (`results.csv` has both).
+
+| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR3 | LeCaR3 vs LRU |
+| --- | --- | --- | --- | --- | --- | --- |
+| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | **0.394** | +19% |
+| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | **0.579** | +5% |
+| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.346 | +14% |
+| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | **0.508** | +17% |
+
+Same ranking as offline: LeCaR3 > FastAge32 > OneShotAPIFirst in 3 of 4
+cases; LFU is still best with a small cache and mostly API traffic.
+
 Reproduce: `python milestone3/task2_offline.py m3-results-task1 m3-results-task2`
 (about 40 s).
