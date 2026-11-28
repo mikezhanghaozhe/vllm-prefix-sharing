@@ -1,4 +1,37 @@
-"""Build paired single-turn and multi-turn traces from a ShareGPT JSON file."""
+"""Build paired single-turn and multi-turn traces from a ShareGPT JSON file.
+
+What it does:
+- Cleans each conversation: unifies role names to user/assistant,
+  drops system messages, and rejects conversations that don't alternate.
+- Builds one request per assistant reply. Each prompt contains the whole history.
+- Tokenizes prompts and responses once, offline.
+- Gives every turn a sending time if they don't already have one(Poisson, lambda = rate).
+- Records the settings (model, context, seed, rate) in the output.
+
+Input: ShareGPT_V3_unfiltered_cleaned_split.json. The dataset card
+(huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered)(94,145 records):
+    [{"id": "QWJhYvA_0",
+      "conversations": [{"from": "human", "value": "Summarize the main ..."},
+                        {"from": "gpt", "value": "Here are the main ..."},
+                        ...]},
+     ...]
+"from" values in the file: gpt, human, system, chatgpt, bing, bard, user.
+
+Output (the trace that run.py replays):
+    {"model": "Qwen/Qwen2.5-0.5B-Instruct", "context": 8192, "seed": 42,
+     "rate": 2.0,
+     "conversations": [
+        {"source_index": 394, "source_id": "Fmivq5V_29",
+         "turns": [{"request_id": "m2-394-0",
+                    "prompt_token_ids": [151644, 8948, 198, ...],
+                    "response_token_ids": [95456, 0, ...],
+                    "arrival_s": 0.6},
+                   ...]},
+        ...]}
+request_id is "m2-<source_index>-<turn>": source_index is the record's
+position in the input file. run.py sends it as X-Request-Id, and vLLM
+turns it into "cmpl-m2-394-0-0".
+"""
 
 import argparse
 import json
@@ -7,51 +40,102 @@ from pathlib import Path
 
 
 def clean_messages(raw_messages):
+    """Cleans each conversation and unifies the role.
+
+    Returns messages in the format apply_chat_template expects, alternating
+    user/assistant and starting with user, or [] if the record is invalid:
+        [{"role": "user", "content": "Summarize the main ..."},
+         {"role": "assistant", "content": "Here are the main ..."}, ...]
+    """
+    # Role Lookup table.
     roles = {"human": "user", "user": "user", "gpt": "assistant",
+             "chatgpt": "assistant", "bing": "assistant", "bard": "assistant",
              "assistant": "assistant", "system": "system"}
+    
     messages = []
     for raw in raw_messages:
+        # Check if message's role is correct.
+        # Must alternate as expected:
+        # user -> assistant -> user -> ...
         role = roles.get(raw.get("from"))
+
+        # As mentioned in the slide, we 
+        # "remove all 'system' messages": for example ShareGPT's 
+        # "This conversation is shared from ChatHub".
         if role == "system" or (role == "assistant" and not messages):
             continue
+
         expected = "assistant" if len(messages) % 2 else "user"
         value = raw.get("value")
+        # Wrong order or empty message is rejected.
         if role != expected or not isinstance(value, str) or not value.strip():
             return []
+
+        # Add the cleaned role 
         messages.append({"role": role, "content": value})
         if role == "user" and "timestamp" in raw:
             messages[-1]["timestamp"] = raw["timestamp"]
     return messages
 
 
-def prepare(records, tokenizer, count, seed, rate, context, min_pairs=1):
+def prepare(records, tokenizer, count, seed, rate, context, min_len=2):
+    """Pick `count` random conversations and turn each into timed requests.
+
+    Each assistant reply becomes one turn:
+        prompt   = chat template applied to every message before the reply
+        response = the reply's token IDs
+
+    Sending times if not already included (Poisson with rate λ = `rate`):
+        conversation start = previous conversation's start + gap
+        next turn          = this conversation's previous turn + gap
+    run.py also waits for the previous answer before sending a follow-up.
+
+    Returns the "conversations" list shown in the module docstring.
+    """
+    # Sample conversations to use.
     rng = random.Random(seed)
     indices = list(range(len(records)))
     rng.shuffle(indices)
-    conversations = []
-    context_skips = 0
+
+    conversations = [] # Output of prepare
+    context_skips = 0 # Number of conversations skipped as it is too long (larger than context)
+    invalid_skips = 0 # Number of conversations skipped as it is invalid.
+
+    # Go through all sampled records.
     for index in indices:
         record = records[index]
+
+        # Invalid message or those with length < required length is skipped
         messages = clean_messages(record.get("conversations", []))
-        if len(messages) // 2 < min_pairs:
+        if len(messages) < min_len:
+            invalid_skips += 1
             continue
+
         chat = [{"role": m["role"], "content": m["content"]} for m in messages]
         turns = []
+
+        # Go through all turns in one record
         for i in range(1, len(messages), 2):
+            # History before reply i, as token IDs, ending with the assistant
+            # header (huggingface.co/docs/transformers/v4.47.1/en/chat_templating).
             prompt = tokenizer.apply_chat_template(
                 chat[:i], tokenize=True, add_generation_prompt=True)
             response = tokenizer.encode(messages[i]["content"],
                                         add_special_tokens=False)
             if not response:
+                print("Response encoding failed")
                 break
+
             if len(prompt) + len(response) > context:
                 context_skips += 1
                 break
+
             turns.append({
                 "request_id": f"m2-{index}-{len(turns)}",
                 "prompt_token_ids": prompt,
                 "response_token_ids": response,
             })
+            # Add timestamp if exists
             if "timestamp" in messages[i - 1]:
                 turns[-1]["arrival_s"] = float(messages[i - 1]["timestamp"])
         else:
@@ -79,7 +163,8 @@ def prepare(records, tokenizer, count, seed, rate, context, min_pairs=1):
                 turn["arrival_s"] = arrival
     multi = sum(len(row["turns"]) > 1 for row in conversations)
     print(f"Selected {count} conversations, {multi} with follow-ups. "
-          f"Skipped {context_skips} conversations over the {context}-token limit.")
+          f"Skipped {context_skips} conversations over the {context}-token limit."
+          f"Skipped {invalid_skips} conversations as they are invalid")
     return conversations
 
 
