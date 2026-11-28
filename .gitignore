@@ -203,3 +203,9 @@ benchmarks/*.json
 # Linting
 actionlint
 shellcheck*/
+
+# Local inputs and experiment outputs (large; regenerate with the README commands)
+/data/
+/runs/
+# m2-results/ keeps only its README and figures
+/m2-results/*/

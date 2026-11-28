@@ -130,11 +130,14 @@ def plot(output, summaries, baseline):
              if row["memory_gib"] in memory and row["policy"] == "LRU"]
     if len({row["block_size"] for row in sizes}) > 1:
         fig, ax = plt.subplots(figsize=(5.5, 4), layout="constrained")
+        # One line per workload and memory size.
         for workload in ("single", "multi"):
-            points = sorted((row["block_size"], row["mean_request_hit_fraction"])
-                            for row in sizes if row["workload"] == workload)
-            if points:
-                ax.plot(*zip(*points), marker="o", label=workload)
+            for gib in sorted(memory, reverse=True):
+                points = sorted((row["block_size"], row["mean_request_hit_fraction"])
+                                for row in sizes
+                                if row["workload"] == workload and row["memory_gib"] == gib)
+                if points:
+                    ax.plot(*zip(*points), marker="o", label=f"{workload}, {gib:g} GiB")
         ax.set_xticks(sorted({row["block_size"] for row in sizes}))
         ax.set(xlabel="Block size (tokens)",
                ylabel="Mean fraction of prompt prefill skipped", ylim=(0, 1))
@@ -193,9 +196,6 @@ def main():
             "evictions": evictions,
             "reuse_gap_samples": len(gaps),
             "mean_request_hit_fraction": mean(row["hit_fraction"] for row in per_request),
-            # Fraction of all prompt tokens whose prefill was skipped.
-            "token_weighted_hit_rate": (sum(row["cached_tokens"] for row in per_request)
-                                        / sum(row["prompt_tokens"] for row in per_request)),
         })
     if not summaries:
         parser.error("No completed experiment cases found")
