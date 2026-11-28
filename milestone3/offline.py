@@ -22,6 +22,7 @@ Eviction rank (lowest is evicted), matching milestone2's evictors:
     python milestone3/offline.py TRACE.json [TRACE.json ...] --blocks 1365 5461
 """
 import argparse
+import bisect
 import heapq
 import json
 from pathlib import Path
@@ -34,6 +35,13 @@ POLICIES = {
     "LRU": lambda b: (b["last"], -b["depth"]),
     "FIFO": lambda b: (b["order"],),
     "LFU": lambda b: (b["hits"], -b["depth"], b["order"]),
+    # Task 2 candidates: each changes one thing relative to LRU.
+    "ProtectReused": lambda b: (b["hits"] > 0, b["last"], -b["depth"]),
+    "APIFirst": lambda b: (b["workload"] != "api", b["last"], -b["depth"]),
+    "OneShotAPIFirst": lambda b: (b["workload"] != "api" or b["hits"] > 0,
+                                  b["last"], -b["depth"]),
+    # Upper bound: evict the block whose next use is furthest in the future.
+    "Belady": lambda b: (-b["next"], -b["depth"]),
 }
 
 
@@ -47,8 +55,9 @@ def block_hashes(tokens):
 
 
 class Cache:
-    def __init__(self, capacity, rank):
+    def __init__(self, capacity, rank, future=None):
         self.capacity, self.rank = capacity, rank
+        self.future = future   # Belady only: hash -> sorted start times of requests using it
         self.blocks = {}       # hash -> block state
         self.free = []         # heap of (rank, version, hash) for free blocks
         self.partial = 0       # unfilled blocks held by running requests
@@ -90,12 +99,16 @@ class Cache:
             b["refs"] -= 1
             b["last"] = now
             if b["refs"] == 0:
+                if self.future is not None:
+                    times = self.future.get(h, ())
+                    j = bisect.bisect_right(times, now)
+                    b["next"] = times[j] if j < len(times) else float("inf")
                 b["version"] += 1
                 heapq.heappush(self.free, (self.rank(b), b["version"], h))
 
 
-def simulate(conversations, capacity, rank):
-    cache = Cache(capacity, rank)
+def simulate(conversations, capacity, rank, future=None):
+    cache = Cache(capacity, rank, future)
     events, rows, seq = [], [], 0
     for conv in conversations:
         heapq.heappush(events, (conv["turns"][0]["arrival_s"], seq, "start", conv, 0))
@@ -113,6 +126,7 @@ def simulate(conversations, capacity, rank):
                 cache.make_room()
                 cache.partial += 1
             rows.append({"request_id": turn["request_id"], "start_s": now,
+                         "hashes": prompt_hashes,
                          "workload": workload, "prompt_tokens": len(prompt),
                          "cached_tokens": hit * BLOCK})
             heapq.heappush(events, (now + SERVICE_S, seq, "finish", conv, i))
@@ -128,6 +142,22 @@ def simulate(conversations, capacity, rank):
                 heapq.heappush(events, (start, seq, "start", conv, i + 1))
         seq += 1
     return rows, cache
+
+
+def future_accesses(conversations, capacity):
+    """Start times of the requests that use each prompt block. Start times don't
+    depend on the eviction policy (fixed answer time), so one LRU pass gives them."""
+    rows, _ = simulate(conversations, capacity, POLICIES["LRU"])
+    future = {}
+    for r in rows:
+        for h in r["hashes"]:
+            future.setdefault(h, []).append(r["start_s"])
+    return {h: sorted(t) for h, t in future.items()}
+
+
+def run(conversations, capacity, policy):
+    future = future_accesses(conversations, capacity) if policy == "Belady" else None
+    return simulate(conversations, capacity, POLICIES[policy], future)
 
 
 def summarize(rows):
@@ -149,7 +179,7 @@ def main():
         name = path.name.removesuffix("-trace.json")
         for blocks in args.blocks:
             for policy in args.policies:
-                rows, cache = simulate(conversations, blocks, POLICIES[policy])
+                rows, cache = run(conversations, blocks, policy)
                 scopes = {"all": rows}
                 workloads = sorted({r["workload"] for r in rows})
                 if len(workloads) > 1:
