@@ -202,6 +202,9 @@ class EngineArgs:
     # Trace-driven simulator (replaces model execution).
     simulator_trace: Optional[str] = None
     simulator_kv_cache_memory_gb: float = 8.0
+    simulator_step_time: float = 0.0
+    simulator_prefill_time_per_token: float = 0.0
+    simulator_decode_time_per_seq: float = 0.0
 
     def __post_init__(self):
         if not self.tokenizer:
@@ -972,6 +975,22 @@ class EngineArgs:
             default=EngineArgs.simulator_kv_cache_memory_gb,
             help='Simulated GPU memory (GiB) for the KV cache. Ignored if '
             '--num-gpu-blocks-override is set.')
+        parser.add_argument(
+            '--simulator-step-time',
+            type=float,
+            default=EngineArgs.simulator_step_time,
+            help='Simulated fixed time (s) of every engine step.')
+        parser.add_argument(
+            '--simulator-prefill-time-per-token',
+            type=float,
+            default=EngineArgs.simulator_prefill_time_per_token,
+            help='Simulated time (s) per prompt token computed (prefix '
+            'cache hits are free).')
+        parser.add_argument(
+            '--simulator-decode-time-per-seq',
+            type=float,
+            default=EngineArgs.simulator_decode_time_per_seq,
+            help='Simulated time (s) per decoding sequence per step.')
 
         return parser
 
@@ -1268,7 +1287,10 @@ class EngineArgs:
             kv_transfer_config=self.kv_transfer_config,
             simulator_config=SimulatorConfig(
                 trace_path=self.simulator_trace,
-                kv_cache_memory_gb=self.simulator_kv_cache_memory_gb),
+                kv_cache_memory_gb=self.simulator_kv_cache_memory_gb,
+                step_time=self.simulator_step_time,
+                prefill_time_per_token=self.simulator_prefill_time_per_token,
+                decode_time_per_seq=self.simulator_decode_time_per_seq),
         )
 
         if envs.VLLM_USE_V1:

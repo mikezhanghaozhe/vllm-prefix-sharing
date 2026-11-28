@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -381,3 +382,43 @@ def record_cache_event(event, **fields):
     if path:
         row = dict(event=event, time_s=time.monotonic(), **fields)
         _open_log(path).write(json.dumps(row) + "\n")
+
+
+# The request whose blocks the block manager is allocating right now. Blocks
+# are cached deep inside the allocator, which doesn't know the request, so
+# the block manager sets this around each allocation (the v0 engine runs one
+# scheduler step at a time, so there is one owner at a time).
+_cache_owner: Optional[str] = None
+
+
+def set_cache_owner(request_id: Optional[str]) -> None:
+    global _cache_owner
+    _cache_owner = request_id
+
+
+def get_cache_owner() -> Optional[str]:
+    return _cache_owner
+
+
+_ENGINE_ID = re.compile(r"^(?:chat)?cmpl-(.+)-\d+$")
+
+
+def request_tag(request_id: Optional[str]) -> Tuple[Optional[str],
+                                                    Optional[str]]:
+    """(workload, conversation) of an engine request ID.
+
+    Milestone 3 clients send X-Request-Id "<workload>.<conversation>.<turn>",
+    which /v1/completions turns into "cmpl-<workload>.<conv>.<turn>-0".
+    Other IDs (e.g. Milestone 2's "m2-<conv>-<turn>") have no workload; their
+    conversation is the ID without its last "-<turn>" part.
+        "cmpl-agent.12.3-0" -> ("agent", "agent.12")
+        "cmpl-m2-394-1-0"   -> (None, "m2-394")
+    """
+    if not request_id:
+        return None, None
+    match = _ENGINE_ID.match(request_id)
+    base = match.group(1) if match else request_id
+    parts = base.split(".")
+    if len(parts) >= 3:
+        return parts[0], ".".join(parts[:-1])
+    return None, base.rsplit("-", 1)[0]

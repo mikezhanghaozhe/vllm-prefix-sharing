@@ -67,10 +67,18 @@ class Simulator:
         self._by_request_id: Dict[str, Tuple[Tuple[int, ...], List[int]]] = {}
 
         if trace_path is not None:
+            # json makes a new int object for every token; share one per
+            # token ID so long agent / coding traces fit in memory.
+            intern: Dict[int, int] = {}
             with open(trace_path) as f:
                 for line in f:
                     if line.strip():
-                        self.add_trace_entry(json.loads(line))
+                        entry = json.loads(line)
+                        for key in ("prompt_token_ids", "response_token_ids"):
+                            if key in entry:
+                                entry[key] = [intern.setdefault(t, t)
+                                              for t in entry[key]]
+                        self.add_trace_entry(entry)
 
     
     def add_trace_entry(self, entry: dict) -> None:

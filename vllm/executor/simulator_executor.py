@@ -1,5 +1,8 @@
+import asyncio
+import time
 from typing import List, Set, Tuple
 
+from vllm.config import SimulatorConfig
 from vllm.executor.executor_base import ExecutorAsyncBase
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -14,6 +17,28 @@ from vllm.worker.cache_engine import CacheEngine
 from vllm.worker.worker import raise_if_cache_size_invalid
 
 logger = init_logger(__name__)
+
+
+def step_latency(execute_model_req: ExecuteModelRequest,
+                 config: SimulatorConfig, block_size: int) -> float:
+    """Simulated duration of one engine step (see SimulatorConfig). Prompt
+    tokens served from the prefix cache are free; with chunked prefill only
+    the part of this chunk that is not cached counts."""
+    num_computed_prefill_tokens = 0
+    num_decode_seqs = 0
+    for metadata in execute_model_req.seq_group_metadata_list:
+        if metadata.is_prompt:
+            chunk = metadata.token_chunk_size or 0
+            seq_data = next(iter(metadata.seq_data.values()))
+            done = seq_data.get_num_computed_tokens()
+            cached = len(metadata.computed_block_nums or []) * block_size
+            cached_in_chunk = min(chunk, max(0, cached - done))
+            num_computed_prefill_tokens += chunk - cached_in_chunk
+        else:
+            num_decode_seqs += len(metadata.seq_data)
+    return (config.step_time +
+            config.prefill_time_per_token * num_computed_prefill_tokens +
+            config.decode_time_per_seq * num_decode_seqs)
 
 
 class SimulatorExecutor(ExecutorAsyncBase):
@@ -66,6 +91,30 @@ class SimulatorExecutor(ExecutorAsyncBase):
     def execute_model(
             self,
             execute_model_req: ExecuteModelRequest) -> List[SamplerOutput]:
+        output = self._simulate_step(execute_model_req)
+        latency = self._latency(execute_model_req)
+        if latency > 0:
+            time.sleep(latency)
+        return output
+
+    async def execute_model_async(
+            self,
+            execute_model_req: ExecuteModelRequest) -> List[SamplerOutput]:
+        output = self._simulate_step(execute_model_req)
+        latency = self._latency(execute_model_req)
+        if latency > 0:
+            # Let the server keep accepting requests while the "GPU" works.
+            await asyncio.sleep(latency)
+        return output
+
+    def _latency(self, execute_model_req: ExecuteModelRequest) -> float:
+        return step_latency(execute_model_req,
+                            self.vllm_config.simulator_config,
+                            self.cache_config.block_size)
+
+    def _simulate_step(
+            self,
+            execute_model_req: ExecuteModelRequest) -> List[SamplerOutput]:
         # Record prefix cache hits the way ModelRunner does while preparing
         # its inputs (_compute_for_prefix_cache_hit), so RequestOutput
         # reports them.
@@ -98,11 +147,6 @@ class SimulatorExecutor(ExecutorAsyncBase):
                                        {token_id: Logprob(logprob=0.0)}))
             outputs.append(CompletionSequenceGroupOutput(samples, None))
         return [SamplerOutput(outputs=outputs)]
-
-    async def execute_model_async(
-            self,
-            execute_model_req: ExecuteModelRequest) -> List[SamplerOutput]:
-        return self.execute_model(execute_model_req)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         raise NotImplementedError("LoRA is not supported by the simulator.")

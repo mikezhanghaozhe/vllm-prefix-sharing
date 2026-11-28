@@ -27,9 +27,11 @@ async def replay(client, model, conversations, workload):
         turns = record["turns"][:1] if workload == "single" else record["turns"]
         completed = []
         for index, turn in enumerate(turns):
+            # A follow-up waits think_s after the previous answer; a turn with
+            # a trace time (arrival_s) is also not sent before that time.
             if "think_s" in turn:
                 await asyncio.sleep(turn["think_s"])
-            else:
+            if "arrival_s" in turn:
                 await asyncio.sleep(max(0, start + turn["arrival_s"] - loop.time()))
             request_id = turn["request_id"]
             sent_s = loop.time() - start
@@ -59,12 +61,15 @@ async def replay(client, model, conversations, workload):
                         finish_reason = choice["finish_reason"] or finish_reason
             if not done or finish_reason != "length" or completion_tokens != len(expected):
                 raise RuntimeError(f"Incomplete or incorrect replay for {request_id}")
+            finished = loop.time()
             completed.append({
                 "request_id": f"cmpl-{request_id}-0",
                 "source_index": record["source_index"],
                 "source_id": record["source_id"], "turn": index,
                 "workload": workload, "sent_s": sent_s,
-                "finished_s": loop.time() - start,
+                "finished_s": finished - start,
+                # time.monotonic(), the clock of the server's cache.jsonl
+                "finished_monotonic": finished,
                 "response_tokens": completion_tokens,
             })
         return completed
@@ -93,7 +98,14 @@ async def wait_until_ready(client, server):
     raise TimeoutError("Server startup exceeded five minutes")
 
 
-async def run_case(path, trace, workload, memory, block_size, policy, *, num_blocks=None):
+async def run_case(path, trace, workload, memory, block_size, policy, *, num_blocks=None,
+                   server_args=(), timeout=120.0):
+    """Start a simulator server for one case, replay the trace and stop it.
+
+    server_args: extra vLLM arguments (e.g. the simulated step times).
+    timeout: per-request HTTP timeout in seconds, None for no limit.
+    """
+    extra_args = list(server_args)
     path.mkdir(parents=True)
     trace_path = path / "trace.jsonl"
     with trace_path.open("w", encoding="utf-8") as handle:
@@ -122,17 +134,19 @@ async def run_case(path, trace, workload, memory, block_size, policy, *, num_blo
     ]
     if num_blocks is not None:
         server_args.extend(["--num-gpu-blocks-override", str(num_blocks)])
+    server_args.extend(extra_args)
     (path / "config.json").write_text(json.dumps(
         {**{key: value for key, value in trace.items() if key != "conversations"},
          "workload": workload, "memory_gib": memory, "block_size": block_size,
-         "policy": policy, **({"num_gpu_blocks": num_blocks} if num_blocks is not None else {})}, indent=2), encoding="utf-8")
+         "policy": policy, **({"num_gpu_blocks": num_blocks} if num_blocks is not None else {}),
+         **({"server_args": extra_args} if extra_args else {})}, indent=2), encoding="utf-8")
     with (path / "server.log").open("w", encoding="utf-8") as log:
         server = subprocess.Popen(server_args, env=env, stdout=log,
                                   stderr=subprocess.STDOUT)
         try:
             url = f"http://127.0.0.1:{port}"
             limits = httpx.Limits(max_connections=None, max_keepalive_connections=20)
-            async with httpx.AsyncClient(base_url=url, timeout=120, limits=limits,
+            async with httpx.AsyncClient(base_url=url, timeout=timeout, limits=limits,
                                          trust_env=False) as client:
                 await wait_until_ready(client, server)
                 rows = await replay(client, trace["model"], trace["conversations"],

@@ -4,6 +4,7 @@ from typing import Sequence as GenericSequence
 from typing import Tuple
 
 from vllm.core.block.block_table import BlockTable
+from vllm.core.block.common import set_cache_owner
 from vllm.core.block.cpu_gpu_block_allocator import CpuGpuBlockAllocator
 from vllm.core.block.interfaces import Block
 from vllm.core.block.prefix_caching_block import (ComputedBlocksTracker,
@@ -105,6 +106,10 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         self._last_access_blocks_tracker = LastAccessBlocksTracker(
             self.block_allocator)
 
+        # seq_id -> request ID, so blocks filled while decoding (append_slots
+        # only gets the sequence) are attributed to the right request.
+        self._seq_owner: Dict[SeqId, str] = {}
+
     def can_allocate(self,
                      seq_group: SequenceGroup,
                      num_lookahead_slots: int = 0) -> AllocStatus:
@@ -171,13 +176,20 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         # NOTE: Here we assume that all sequences in the group have the same
         # prompt.
         seq = waiting_seqs[0]
-        block_table: BlockTable = self._allocate_sequence(seq)
+        # Blocks cached during this allocation belong to this request.
+        set_cache_owner(seq_group.request_id)
+        try:
+            block_table: BlockTable = self._allocate_sequence(seq)
+        finally:
+            set_cache_owner(None)
         self.block_tables[seq.seq_id] = block_table
+        for waiting_seq in waiting_seqs:
+            self._seq_owner[waiting_seq.seq_id] = seq_group.request_id
         # A preempted request can reacquire its own blocks.
         if (self.enable_caching
                 and seq_group.metrics.first_scheduled_time is None):
             self.block_allocator.record_prefix_hits(
-                block_table.physical_block_ids)
+                block_table.physical_block_ids, seq_group.request_id)
 
         # Track seq
         self._last_access_blocks_tracker.add_seq(seq.seq_id)
@@ -244,12 +256,18 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
 
         block_table = self.block_tables[seq.seq_id]
 
-        block_table.append_token_ids(
-            token_ids=block_table.get_unseen_token_ids(seq.get_token_ids()),
-            num_lookahead_slots=num_lookahead_slots,
-            num_computed_slots=seq.data.get_num_computed_tokens(),
-            extra_hash=seq.extra_hash(),
-        )
+        # Blocks filled while decoding belong to the sequence's request.
+        set_cache_owner(self._seq_owner.get(seq.seq_id))
+        try:
+            block_table.append_token_ids(
+                token_ids=block_table.get_unseen_token_ids(
+                    seq.get_token_ids()),
+                num_lookahead_slots=num_lookahead_slots,
+                num_computed_slots=seq.data.get_num_computed_tokens(),
+                extra_hash=seq.extra_hash(),
+            )
+        finally:
+            set_cache_owner(None)
         # Return any new copy-on-writes.
         new_cows = self.block_allocator.clear_copy_on_writes()
         return new_cows
@@ -268,6 +286,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         # Untrack seq
         self._last_access_blocks_tracker.remove_seq(seq_id)
         self._computed_blocks_tracker.remove_seq(seq_id)
+        self._seq_owner.pop(seq_id, None)
 
         # Free table/blocks
         self.block_tables[seq_id].free()
@@ -378,9 +397,14 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
             if len(blocks) == 0:
                 continue
 
-            seq_swap_mapping = self.block_allocator.swap(blocks=blocks,
-                                                         src_device=Device.CPU,
-                                                         dst_device=Device.GPU)
+            set_cache_owner(seq_group.request_id)
+            try:
+                seq_swap_mapping = self.block_allocator.swap(
+                    blocks=blocks,
+                    src_device=Device.CPU,
+                    dst_device=Device.GPU)
+            finally:
+                set_cache_owner(None)
 
             # Refresh the block ids of the table (post-swap)
             self.block_tables[seq.seq_id].update(blocks)

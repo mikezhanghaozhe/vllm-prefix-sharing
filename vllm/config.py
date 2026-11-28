@@ -2515,6 +2515,15 @@ class SimulatorConfig:
     # --num-gpu-blocks-override is set.
     kv_cache_memory_gb: float = 8.0
 
+    # Simulated duration of one engine step, in seconds:
+    #   step_time + prefill_time_per_token * prompt tokens computed
+    #             + decode_time_per_seq * decoding sequences
+    # Prompt tokens served from the prefix cache cost nothing. All zero (the
+    # default) means steps take only as long as the CPU needs.
+    step_time: float = 0.0
+    prefill_time_per_token: float = 0.0
+    decode_time_per_seq: float = 0.0
+
 
 class KVTransferConfig(BaseModel):
     """Configuration for distributed KV cache transfer."""

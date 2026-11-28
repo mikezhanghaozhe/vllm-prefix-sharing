@@ -6,12 +6,13 @@ from typing import (Dict, FrozenSet, Iterable, List, Optional, Set,
 
 from vllm.core.block.common import (CacheMetricData, CopyOnWriteTracker,
                                     get_all_blocks_recursively,
-                                    record_cache_event)
+                                    get_cache_owner, record_cache_event)
 from vllm.core.block.interfaces import (Block, BlockAllocator, BlockId, Device,
                                         DeviceAwareBlockAllocator)
 from vllm.core.block.naive_block import (BlockPool, NaiveBlock,
                                          NaiveBlockAllocator)
-from vllm.core.evictor import EvictionPolicy, Evictor, make_evictor
+from vllm.core.evictor import (EvictionPolicy, Evictor, make_evictor,
+                               parse_policy)
 from vllm.sequence import Sequence
 
 PrefixHash = int
@@ -105,10 +106,13 @@ class PrefixCachingBlockAllocator(BlockAllocator):
 
         # Evitor used to maintain how we want to handle those computed blocks
         # if we find memory pressure is high.
+        # VLLM_PREFIX_EVICTION_POLICY: LRU, FIFO, LFU or WARD[:options], e.g.
+        # "WARD:cls=infer" (see vllm/core/ward.py).
         policy_override = os.environ.get("VLLM_PREFIX_EVICTION_POLICY")
+        policy_options = None
         if policy_override:
-            eviction_policy = EvictionPolicy[policy_override.upper()]
-        self.evictor: Evictor = make_evictor(eviction_policy)
+            eviction_policy, policy_options = parse_policy(policy_override)
+        self.evictor: Evictor = make_evictor(eviction_policy, policy_options)
 
         # We share the refcounter between allocators. This allows us to promote
         # blocks originally allocated in the hashless allocator to immutable
@@ -199,11 +203,14 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             blocks.append(prev_block)
         return blocks
 
-    def record_prefix_hits(self, block_ids: List[int]) -> None:
+    def record_prefix_hits(self, block_ids: List[int],
+                           owner: Optional[str] = None) -> None:
+        """Tell the evictor that request `owner` reused these blocks (the
+        computed prefix of block_ids)."""
         for block_id in block_ids:
             if not self.block_is_computed(block_id):
                 break
-            self.evictor.hit(block_id)
+            self.evictor.hit(block_id, owner)
 
     def allocate_mutable_block(self,
                                prev_block: Optional[Block],
@@ -470,9 +477,15 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             # because other sequences in the same batch cannot reuse
             # this block.
             self._cached_blocks[block.content_hash] = block.block_id
-            self.evictor.admit(block.block_id)
+            prev_block = block.prev_block
+            parent_hash = (prev_block.content_hash
+                           if prev_block is not None else None)
+            owner = get_cache_owner()
+            self.evictor.admit(block.block_id, block.content_hash,
+                               parent_hash, owner)
             record_cache_event("admit", block_id=block.block_id,
-                               block_hash=block.content_hash)
+                               block_hash=block.content_hash,
+                               parent_hash=parent_hash, owner=owner)
             # Mark this block as touched so that it can be marked as
             # computed after the entire batch of sequences are scheduled.
             self._touched_blocks.add(block.block_id)
