@@ -109,6 +109,35 @@ def test_repeated_prompts_are_served_in_trace_order(tmp_path, tokenizer):
     assert sim.next_token("3", ids, 0) == tokenizer.eos_token_id
 
 
+def test_request_id_entries_keep_identical_prompts_apart(tmp_path, tokenizer):
+    """Two entries share a prompt but not a response. Matching by prompt
+    would give the request that arrives first the first entry's response;
+    matching by request ID gives each request its own, in any order."""
+    prompt = tokenizer.encode("hello")
+    path = write_trace(tmp_path / "t.jsonl", [
+        {"request_id": "cmpl-a-0", "prompt_token_ids": prompt,
+         "response_token_ids": [11, 12]},
+        {"request_id": "cmpl-b-0", "prompt_token_ids": prompt,
+         "response_token_ids": [21, 22, 23]},
+    ])
+    sim = Simulator(path, tokenizer)
+    # B arrives before A, the reverse of trace order.
+    assert [sim.next_token("cmpl-b-0", prompt, i) for i in range(3)] == \
+        [21, 22, 23]
+    assert [sim.next_token("cmpl-a-0", prompt, i) for i in range(2)] == \
+        [11, 12]
+
+
+def test_request_id_entry_rejects_wrong_prompt(tmp_path, tokenizer):
+    path = write_trace(tmp_path / "t.jsonl", [
+        {"request_id": "cmpl-a-0", "prompt_token_ids": tokenizer.encode("hi"),
+         "response_token_ids": [11]},
+    ])
+    sim = Simulator(path, tokenizer)
+    with pytest.raises(ValueError, match="prompt mismatch"):
+        sim.next_token("cmpl-a-0", tokenizer.encode("bye"), 0)
+
+
 def test_unknown_prompt_finishes_immediately(tokenizer, trace_path):
     sim = Simulator(trace_path, tokenizer)
     ids = tokenizer.encode("not in the trace")
@@ -259,7 +288,7 @@ def server(tmp_path_factory):
     proc = subprocess.Popen([
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
         "--model", CHAT_MODEL, "--simulator-trace", path,
-        "--enable-prefix-caching", "--host", "127.0.0.1", "--port",
+        "--enable-prefix-caching", "--return-tokens-as-token-ids", "--host", "127.0.0.1", "--port",
         str(port)
     ])
     url = f"http://127.0.0.1:{port}"
@@ -300,11 +329,57 @@ def test_server_completion_streaming(server):
                              "model": CHAT_MODEL,
                              "prompt": "The quick brown fox",
                              "max_tokens": 50,
-                             "stream": True
+                             "stream": True, "logprobs": 0
                          },
                          stream=True)
+    token_ids = []
     text = ""
     for line in resp.iter_lines():
         if line.startswith(b"data: ") and line != b"data: [DONE]":
-            text += json.loads(line[6:])["choices"][0]["text"]
+            choice = json.loads(line[6:])["choices"][0]
+            text += choice["text"]
+            token_ids.extend(int(t.removeprefix("token_id:"))
+                             for t in choice["logprobs"]["tokens"])
     assert text == " jumps over the lazy dog."
+    tokenizer = get_tokenizer(CHAT_MODEL)
+    assert token_ids == (
+        tokenizer.encode(text, add_special_tokens=False)
+        + [tokenizer.eos_token_id]
+    )
+
+@pytest.mark.parametrize("suffix, skipped", [([102], 32), ([], 32)])
+def test_online_replay_reports_exact_shared_prefix(tmp_path, suffix, skipped):
+    import asyncio
+
+    from milestone2.analyze import measure
+    from milestone2.run import run_case
+
+    shared = [100] * 32
+    turns = [
+        {"request_id": "m2-first", "prompt_token_ids": shared + [101],
+         "response_token_ids": [110]},
+        {"request_id": "m2-second", "prompt_token_ids": shared + suffix,
+         "response_token_ids": [111]},
+    ]
+    for turn in turns:
+        turn["arrival_s"] = 0
+    trace = {
+        "model": MODEL, "context": 128,
+        "conversations": [{"source_index": 0, "source_id": "shared-prefix",
+                           "turns": turns}],
+    }
+    path = tmp_path / "online-prefix"
+    asyncio.run(run_case(path, trace, "multi", 0.0625, 16, "LRU"))
+    requests = json.loads((path / "requests.json").read_text())
+    events = [json.loads(line) for line in
+              (path / "cache.jsonl").read_text().splitlines()]
+    rows, blocks, _, evictions = measure(requests, events)
+    assert [row["cached_tokens"] for row in rows] == [0, skipped]
+    assert rows[1]["hit_fraction"] == skipped / (32 + len(suffix))
+    assert evictions == 0
+    assert sorted(block["hits"] for block in blocks) == [1, 1]
+    prefills = [event for event in events if event["event"] == "prefill"]
+    admissions = [(event["block_id"], event["block_hash"])
+                  for event in events if event["event"] == "admit"
+                  and event["time_s"] <= prefills[0]["time_s"]]
+    assert [tuple(hit) for hit in prefills[1]["hits"]] == admissions

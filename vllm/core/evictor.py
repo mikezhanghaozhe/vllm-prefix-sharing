@@ -9,12 +9,21 @@ class EvictionPolicy(enum.Enum):
        Evictor subclass.
     """
     LRU = enum.auto()
+    FIFO = enum.auto()
+    LFU = enum.auto()
 
 
 class Evictor(ABC):
     """The Evictor subclasses should be used by the BlockAllocator class to
     handle eviction of freed Blocks.
     """
+
+
+    def admit(self, block_id: int) -> None:
+        """Observe admission of a new full block."""
+
+    def hit(self, block_id: int) -> None:
+        """Observe reuse of a block by a new request."""
 
     @abstractmethod
     def __init__(self):
@@ -37,10 +46,8 @@ class Evictor(ABC):
         """Adds block to the evictor, making it a candidate for eviction"""
         pass
 
-    @abstractmethod
     def update(self, block_id: int, last_accessed: float):
-        """Update corresponding block's access time in metadata"""
-        pass
+        """Update the access time for policies that use recency."""
 
     @abstractmethod
     def remove(self, block_id: int):
@@ -147,8 +154,66 @@ class LRUEvictor(Evictor):
         return len(self.free_table)
 
 
+class RankedEvictor(Evictor):
+    """Rank free blocks by admission order (FIFO) or hit count (LFU).
+
+    LFU ties go to the deepest block (most hashed tokens), then admission
+    order. FIFO evicts strictly by admission order."""
+
+    def __init__(self, policy: EvictionPolicy):
+        self.policy = policy
+        self.candidates: Dict[int, int] = {}
+        self.ranks: Dict[int, Tuple[int, int]] = {}
+        self.depth: Dict[int, int] = {}
+        self.next_order = 0
+
+    def admit(self, block_id: int) -> None:
+        self.ranks[block_id] = (0, self.next_order)
+        self.next_order += 1
+
+    def hit(self, block_id: int) -> None:
+        if self.policy == EvictionPolicy.LFU:
+            hits, order = self.ranks[block_id]
+            self.ranks[block_id] = (hits + 1, order)
+
+    def __contains__(self, block_id: int) -> bool:
+        return block_id in self.candidates
+
+    def evict(self) -> Tuple[int, int]:
+        if not self.candidates:
+            raise ValueError("No usable cache memory left")
+
+        block_id = min(self.candidates, key=self._rank)
+        del self.ranks[block_id]
+        self.depth.pop(block_id, None)
+        return block_id, self.candidates.pop(block_id)
+
+    def _rank(self, block_id: int):
+        hits, order = self.ranks[block_id]
+        if self.policy == EvictionPolicy.LFU:
+            # Like LRUEvictor, evict the deepest block on ties so the rest of
+            # the prefix stays usable.
+            return (hits, -self.depth[block_id], order)
+        return (hits, order)
+
+    def add(self, block_id: int, content_hash: int, num_hashed_tokens: int,
+            last_accessed: float):
+        # LFU breaks ties with the token count; only LRU uses the access time.
+        self.candidates[block_id] = content_hash
+        self.depth[block_id] = num_hashed_tokens
+
+    def remove(self, block_id: int):
+        self.candidates.pop(block_id)
+        self.depth.pop(block_id, None)
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.candidates)
+
+
 def make_evictor(eviction_policy: EvictionPolicy) -> Evictor:
     if eviction_policy == EvictionPolicy.LRU:
         return LRUEvictor()
-    else:
-        raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")
+    if eviction_policy in (EvictionPolicy.FIFO, EvictionPolicy.LFU):
+        return RankedEvictor(eviction_policy)
+    raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")

@@ -9,6 +9,7 @@ from typing import Sequence as GenericSequence
 from typing import Set, Tuple, Union
 
 from vllm.config import CacheConfig, LoRAConfig, SchedulerConfig
+from vllm.core.block.common import record_cache_event
 from vllm.core.interfaces import AllocStatus, BlockSpaceManager
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -1303,6 +1304,7 @@ class Scheduler:
                 scheduler_outputs.scheduled_seq_groups):
             seq_group = scheduled_seq_group.seq_group
             token_chunk_size = scheduled_seq_group.token_chunk_size
+            first_schedule = seq_group.metrics.first_scheduled_time is None
             seq_group.maybe_set_first_scheduled_time(now)
 
             seq_group_metadata = self._seq_group_metadata_cache[
@@ -1350,6 +1352,19 @@ class Scheduler:
                 assert len(seqs) == 1
                 num_computed_tokens = seqs[0].data.get_num_computed_tokens()
                 is_first_prefill = num_computed_tokens == 0
+                if first_schedule and os.environ.get("VLLM_PREFIX_EXPERIMENT_LOG"):
+                    seq = seqs[0]
+                    prompt_ids = seq.data.get_prompt_token_ids()
+                    block_size = self.cache_config.block_size
+                    hits = []
+                    if common_computed_block_nums:
+                        blocks = self.block_manager.block_tables[seq.seq_id].blocks
+                        hits = [(block_id, blocks[i].content_hash)
+                                for i, block_id in enumerate(common_computed_block_nums)]
+                    record_cache_event(
+                        "prefill", request_id=seq_group.request_id,
+                        prompt_tokens=len(prompt_ids), block_size=block_size,
+                        hits=hits)
                 # In the next iteration, all prompt tokens are not computed.
                 # It means the prefill is chunked, and we don't need sampling.
                 # NOTE: We use get_len instead of get_prompt_len because when

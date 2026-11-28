@@ -7,6 +7,7 @@ import pytest
 
 from tests.core.utils import create_dummy_lora_sequence, create_dummy_sequence
 from vllm.core.block.cpu_gpu_block_allocator import CpuGpuBlockAllocator
+from vllm.core.evictor import EvictionPolicy
 from vllm.core.block.interfaces import Block, BlockAllocator
 from vllm.core.block.prefix_caching_block import (ComputedBlocksTracker,
                                                   PrefixCachingBlock,
@@ -795,6 +796,67 @@ class TestPrefixCachingBlockAllocator:
         cached_blocks = allocator.find_cached_blocks_prefix(
             block_hashes=block_hashes_seq1)
         assert len(cached_blocks) == len(blocks_seq1) - num_evicted_blocks
+
+    @staticmethod
+    def test_prefix_lookup_stops_at_fifo_eviction_gap():
+        allocator = PrefixCachingBlockAllocator(
+            num_blocks=4, block_size=4, eviction_policy=EvictionPolicy.FIFO)
+        chain = TestPrefixCachingBlockAllocator.create_immutable_chain
+        blocks = chain(4, list(range(16)), allocator)
+        hashes = [block.content_hash for block in blocks]
+        allocator.mark_blocks_as_computed([])
+        for block in blocks:
+            allocator.free(block)
+
+        chain(4, list(range(16, 20)), allocator)
+        assert hashes[0] not in allocator._cached_blocks
+        assert hashes[1] in allocator._cached_blocks
+        assert allocator.find_cached_blocks_prefix(hashes) == []
+
+    @staticmethod
+    def test_lfu_counts_only_computed_prefix_hits(monkeypatch):
+        from tests.core.utils import create_dummy_prompt
+        from vllm.config import CacheConfig, SchedulerConfig
+        from vllm.core.scheduler import Scheduler
+
+        monkeypatch.setenv("VLLM_PREFIX_EVICTION_POLICY", "LFU")
+        cache = CacheConfig(4, 1.0, 0, "auto", enable_prefix_caching=True)
+        cache.num_gpu_blocks, cache.num_cpu_blocks = 2, 2
+        config = SchedulerConfig("generate", max_num_batched_tokens=16,
+                                 max_num_seqs=1, max_model_len=16)
+        scheduler = Scheduler(config, cache, None)
+        allocator = scheduler.block_manager.block_allocator._allocators[Device.GPU]
+        seq, group = create_dummy_prompt("1", prompt_length=8, block_size=4)
+        scheduler.add_seq_group(group)
+        scheduler.schedule()
+        first_id, second_id = scheduler.block_manager.get_block_table(seq)
+
+        # Force recomputation before the first output token.
+        scheduler._preempt_by_recompute(scheduler.running.pop())
+        scheduler.add_seq_group(group)
+        scheduler.schedule()
+        assert allocator.evictor.ranks[first_id][0] == 0
+        assert allocator.evictor.ranks[second_id][0] == 0
+        scheduler.abort_seq_group("1")
+
+        _, other = create_dummy_prompt("2", prompt_length=8, block_size=4)
+        scheduler.add_seq_group(other)
+        scheduler.schedule()
+        assert allocator.evictor.ranks[first_id][0] == 1
+        assert allocator.evictor.ranks[second_id][0] == 1
+        scheduler.abort_seq_group("2")
+
+        # On a hit-count tie LFU evicts the deepest block, like LRUEvictor,
+        # so the first block of the prefix stays usable.
+        temporary = allocator.allocate_mutable_block(None)
+        assert temporary.block_id == second_id
+        allocator.free(temporary)
+
+        seq, other = create_dummy_prompt("3", prompt_length=8, block_size=4)
+        scheduler.add_seq_group(other)
+        scheduler.schedule()
+        assert scheduler.block_manager.get_block_table(seq)[0] == first_id
+        assert allocator.evictor.ranks[first_id][0] == 2
 
     @staticmethod
     def create_immutable_chain(
