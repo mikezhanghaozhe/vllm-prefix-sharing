@@ -63,15 +63,15 @@ curl -fL https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfilter
   -o ShareGPT_V3_unfiltered_cleaned_split.json
 
 python milestone2/prepare.py ShareGPT_V3_unfiltered_cleaned_split.json sharegpt-trace.json \
-  --count 100 --seed 42 --rate 10 --think-time 5 --context 2048
+  --count 100 --seed 42 --start-rate 2.0 --think-rate 0.2 --context 8192
 ```
 
 The prepared trace uses the Qwen2.5-0.5B-Instruct chat template. Both workloads
 use the same conversations and conversation start times. Single-turn replay
 sends only the first turn. For ShareGPT, conversation start times are a
-Poisson process with `--rate` conversations per second. Each follow-up is sent
-after the previous response finishes plus an exponential think time with mean
-`--think-time` seconds (default 5). User messages with numeric `timestamp` values in seconds use their recorded
+Poisson process with `--start-rate` conversations per second. Each follow-up is
+sent after the previous response finishes plus an exponential think time with
+Poisson rate `--think-rate` per second. User messages with numeric `timestamp` values in seconds use their recorded
 offsets from the earliest selected turn. Regenerate older prepared traces.
 
 Check one real conversation before running the sweep:
@@ -93,8 +93,8 @@ python milestone2/analyze.py m2-results
 ```
 
 The full run compares single-turn and multi-turn workloads. It sweeps 7 KV
-cache sizes (0.0625–8 GiB) for LRU, FIFO and LFU eviction, plus block sizes
-8, 16 and 32, and takes roughly 3× longer than before (46 server runs). LFU
+cache sizes (0.125–8 GiB) for LRU, FIFO and LFU eviction, plus block sizes
+8, 16 and 32 at 0.25 GiB (46 server runs). LFU
 breaks ties by evicting the deepest block first (like vLLM's LRU), while FIFO
 evicts strictly by admission order. For a quicker check,
 pass `--baseline-only` to `run.py`. Use a new output directory for each run.
@@ -104,7 +104,7 @@ If a case fails, check its `server.log` under the output directory.
 | --- | --- |
 | `baseline_cdfs.png` | Baseline distributions of cached prompt fraction, hits per block (symlog axis), and time between hits within a cache residency |
 | `cache_size_sweep.png` | Mean cached prompt fraction against KV cache size in blocks, one line per eviction policy |
-| `block_size.png` | Mean cached prompt fraction for block sizes 8, 16 and 32 (8 GiB, LRU) |
+| `block_size.png` | Mean cached prompt fraction for block sizes 8, 16 and 32 (0.25 GiB, LRU) |
 | `hit_by_turn.png` | Mean cached prompt fraction by turn number in the multi-turn baseline |
 | `summary.csv` | Request counts, configurations, `num_gpu_blocks`, mean cached prompt fraction, and `token_weighted_hit_rate` for each case |
 | `*/request_metrics.csv`, `*/block_metrics.csv`, `*/reuse_gaps.csv` | Individual measurements behind the plots |

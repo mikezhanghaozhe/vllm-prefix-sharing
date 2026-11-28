@@ -12,7 +12,10 @@ from pathlib import Path
 import httpx
 
 # Simulated KV cache memory (GiB) for the size sweep, run with every policy.
-CACHE_SIZES_GIB = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 8.0]
+# Every size must hold one --context-length request (0.125 GiB = 10,912 tokens).
+CACHE_SIZES_GIB = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
+# Block sizes are compared at a size where blocks get evicted.
+BLOCK_SWEEP_GIB = 0.25
 POLICIES = ["LRU", "FIFO", "LFU"]
 
 
@@ -37,7 +40,7 @@ async def replay(client, model, conversations, workload):
             async with client.stream(
                 "POST", "/v1/completions", headers={"X-Request-Id": request_id},
                 json={"model": model, "prompt": turn["prompt_token_ids"],
-                      "max_tokens": len(expected), "ignore_eos": True,
+                      "max_tokens": len(expected),
                       "stream": True, "stream_options": {"include_usage": True}},
             ) as response:
                 response.raise_for_status()
@@ -97,13 +100,12 @@ async def run_case(path, trace, workload, memory, block_size, policy, *, num_blo
         for conv in trace["conversations"]:
             turns = conv["turns"][:1] if workload == "single" else conv["turns"]
             for turn in turns:
-                entry = dict(turn, request_id=f"cmpl-{turn['request_id']}-0")
-                handle.write(json.dumps(entry) + "\n")
+                handle.write(json.dumps(turn) + "\n")
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    env = dict(os.environ, VLLM_FORCE_SIMULATOR="1", VLLM_USE_V1="0",
+    env = dict(os.environ, VLLM_FORCE_SIMULATOR="1",
                VLLM_PREFIX_EXPERIMENT_LOG=str((path / "cache.jsonl").resolve()),
                VLLM_PREFIX_EVICTION_POLICY=policy, VLLM_NO_USAGE_STATS="1")
     server_args = [
@@ -147,6 +149,8 @@ def main():
     parser.add_argument("trace", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="Number of cases to run at the same time")
     args = parser.parse_args()
     trace = json.loads(args.trace.read_text(encoding="utf-8"))
     cases = [("baseline", 8.0, 16, "LRU")]
@@ -155,14 +159,20 @@ def main():
         cases += [(f"mem{memory}_{policy.lower()}", memory, 16, policy)
                   for memory in CACHE_SIZES_GIB for policy in POLICIES
                   if (memory, policy) != (8.0, "LRU")]
-        cases += [("block_8", 8.0, 8, "LRU"), ("block_32", 8.0, 32, "LRU")]
+        cases += [(f"block_{size}", BLOCK_SWEEP_GIB, size, "LRU") for size in (8, 32)]
 
     async def run():
-        for name, memory, block_size, policy in cases:
-            for workload in ("single", "multi"):
+        # Each case has its own server, port and output folder, so cases can overlap.
+        slots = asyncio.Semaphore(args.jobs)
+
+        async def one(name, memory, block_size, policy, workload):
+            async with slots:
                 path = args.output / f"{name}_{workload}"
                 print(f"Running {path}", flush=True)
                 await run_case(path, trace, workload, memory, block_size, policy)
+
+        await asyncio.gather(*(one(*case, workload) for case in cases
+                               for workload in ("single", "multi")))
 
     asyncio.run(run())
 

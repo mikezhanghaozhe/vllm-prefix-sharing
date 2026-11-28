@@ -318,9 +318,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
         return self._allocators[device].mark_blocks_as_accessed(block_ids, now)
 
     def record_prefix_hits(self, block_ids: List[int]) -> None:
-        allocator = self._allocators[Device.GPU]
-        if isinstance(allocator, PrefixCachingBlockAllocator):
-            allocator.record_prefix_hits(block_ids)
+        self._allocators[Device.GPU].record_prefix_hits(block_ids)
 
     def mark_blocks_as_computed(self, block_ids: List[int]) -> None:
         """Mark blocks as accessed, only use for prefix caching."""

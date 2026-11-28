@@ -12,7 +12,7 @@ from vllm.core.block.interfaces import (Block, BlockAllocator, BlockId, Device,
 from vllm.core.block.naive_block import (BlockPool, NaiveBlock,
                                          NaiveBlockAllocator)
 from vllm.core.evictor import EvictionPolicy, Evictor, make_evictor
-from vllm.sequence import Sequence, SequenceStatus
+from vllm.sequence import Sequence
 
 PrefixHash = int
 
@@ -972,10 +972,13 @@ class ComputedBlocksTracker:
 
         # TODO(rickyx): This hack could be removed once we mark blocks as
         # computed correctly with chunked prefills.
-        if (num_computed_tokens_prev is not None and seq.is_prefill()
-                and seq.status != SequenceStatus.WAITING):
-            # Keep the original hit count across prefill chunks, since blocks
-            # can be marked computed before the whole prompt is processed.
+        if num_computed_tokens_prev is not None and seq.is_prefill():
+            # For a sequence that is still in prefill, we don't
+            # recompute the number of cached tokens.
+            # This also handles correctly chunked prefill since currently
+            # we mark blocks as computed even if the sequence is still partially
+            # prefilled. So a continuously prefilled sequence should not
+            # see its cached token count change while running.
             return num_computed_tokens_prev
 
         block_hashes = self._seq_id_to_blocks_hashes[seq.seq_id]

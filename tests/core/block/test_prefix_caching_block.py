@@ -12,7 +12,7 @@ from vllm.core.block.interfaces import Block, BlockAllocator
 from vllm.core.block.prefix_caching_block import (ComputedBlocksTracker,
                                                   PrefixCachingBlock,
                                                   PrefixCachingBlockAllocator)
-from vllm.sequence import Logprob, SequenceStatus
+from vllm.sequence import Logprob
 from vllm.utils import Device
 
 
@@ -928,14 +928,7 @@ class TestComputedBlocksTracker:
         mock_allocator.find_cached_blocks_prefix.return_value = [
             None
         ]  # 1 block cached.
-        # A waiting request sees newly cached blocks and evictions.
-        assert tracker.get_num_cached_tokens(seq1) == 4
-        mock_allocator.find_cached_blocks_prefix.return_value = []
-        assert tracker.get_num_cached_tokens(seq1) == 0
-
-        # An already-running prefill keeps its original count.
-        seq1.status = SequenceStatus.RUNNING
-        mock_allocator.find_cached_blocks_prefix.return_value = [None]
+        # Result is cached for prefill sequence.
         assert tracker.get_num_cached_tokens(seq1) == 0
 
         # Mark the sequence as non-prefill.

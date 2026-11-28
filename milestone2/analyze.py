@@ -124,9 +124,10 @@ def plot(output, summaries, baseline):
         fig.savefig(output / "cache_size_sweep.png", dpi=180)
         plt.close(fig)
 
-    # Block size sweep: 8 GiB, LRU (block_8, baseline, block_32).
+    # Block size sweep: LRU at the memory the block_* cases use.
+    memory = {row["memory_gib"] for row in summaries if row["case"].startswith("block_")}
     sizes = [row for row in summaries
-             if row["memory_gib"] == 8.0 and row["policy"] == "LRU"]
+             if row["memory_gib"] in memory and row["policy"] == "LRU"]
     if len({row["block_size"] for row in sizes}) > 1:
         fig, ax = plt.subplots(figsize=(5.5, 4), layout="constrained")
         for workload in ("single", "multi"):
@@ -170,18 +171,10 @@ def main():
     baseline = {}
     for config_path in sorted(args.output.glob("*/config.json")):
         path = config_path.parent
-        try:
-            requests = json.loads((path / "requests.json").read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            print(f"Skipping {path.name} (missing or incomplete requests.json)")
-            continue
+        requests = json.loads((path / "requests.json").read_text(encoding="utf-8"))
         config = json.loads(config_path.read_text(encoding="utf-8"))
         with (path / "cache.jsonl").open(encoding="utf-8") as handle:
-            try:
-                per_request, per_block, gaps, evictions = measure(requests, map(json.loads, handle))
-            except (KeyError, ValueError) as error:
-                print(f"Skipping {path.name} (invalid cache log: {error})")
-                continue
+            per_request, per_block, gaps, evictions = measure(requests, map(json.loads, handle))
         write_csv(path / "request_metrics.csv", list(per_request[0]), per_request)
         write_csv(path / "block_metrics.csv", ["block_hash", "hits"], per_block)
         write_csv(path / "reuse_gaps.csv", ["block_hash", "request_id", "gap_s"], gaps)
