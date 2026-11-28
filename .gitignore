@@ -204,6 +204,8 @@ benchmarks/*.json
 actionlint
 shellcheck*/
 
-# M3 Task 1 results (large per-case logs)
-/m3-results-task1
-/m3-results-task2
+# Local inputs and experiment outputs (large; regenerate with the README commands)
+/data/
+/runs/
+# m2-results/ keeps only its README and figures
+/m2-results/*/

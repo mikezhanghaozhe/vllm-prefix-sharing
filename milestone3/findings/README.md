@@ -1,7 +1,7 @@
 # Milestone 3 findings
 
-Small, final results only. Raw runs stay in the gitignored `m3-results-task1/`
-and `m3-results-task2/` folders.
+Small, final results only. Raw runs stay in the gitignored `runs/m3-task1/`
+and `runs/m3-task2/` folders.
 
 ## Task 1: best policy per workload (engine runs)
 
@@ -159,5 +159,5 @@ within 0.014 of the offline prediction (`results.csv` has both).
 Same ranking as offline: LeCaR3 > FastAge32 > OneShotAPIFirst in 3 of 4
 cases; LFU is still best with a small cache and mostly API traffic.
 
-Reproduce: `python milestone3/task2_offline.py m3-results-task1 m3-results-task2`
+Reproduce: `python milestone3/task2_offline.py runs/m3-task1 runs/m3-task2`
 (about 40 s).

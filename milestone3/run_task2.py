@@ -4,7 +4,7 @@ Each mixed trace x cache size x policy. LRU and LFU are the baselines;
 ONESHOT, FASTAGE and LECAR3 are WorkloadEvictor policies (vllm/core/evictor.py).
 Then compares with the offline simulator and writes milestone3/findings/task2_engine/.
 
-    python milestone3/run_task2.py m3-results-task2
+    python milestone3/run_task2.py runs/m3-task2
 """
 import argparse
 import asyncio

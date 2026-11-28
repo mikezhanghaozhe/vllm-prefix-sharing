@@ -18,12 +18,13 @@ is 87% `api` and 13% `text` requests. All workloads use block size 16 and an
 8,192-token context.
 
 ```bash
-python milestone3/prepare_task1.py ShareGPT_V3_unfiltered_cleaned_split.json \
-  AGENTBANK_DIR qwen_traceB_blksz_16.jsonl m3-results-task1
+python milestone3/prepare_task1.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
+  data/agentbank data/bailian/qwen_traceB_blksz_16.jsonl runs/m3-task1
 ```
 
-`AGENTBANK_DIR` holds `alfworld.parquet`, `webshop.parquet` and
-`intercode_bash.parquet` from [AgentBank](https://huggingface.co/datasets/Solaris99/AgentBank).
+`data/agentbank/` holds `alfworld.parquet`, `webshop.parquet` and
+`intercode_bash.parquet` from [AgentBank](https://huggingface.co/datasets/Solaris99/AgentBank); `data/bailian/` holds trace B from
+[qwen-bailian-usagetraces-anon](https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon).
 
 ## Task 1: best policy per workload (`run_task1.py`, `analyze_task1.py`)
 
@@ -31,8 +32,8 @@ Each workload × LRU, FIFO, LFU × 0.25 GiB (1,365 blocks) and 1 GiB (5,461 bloc
 18 engine runs, about 1 hour. Finished cases are skipped on rerun.
 
 ```bash
-python milestone3/run_task1.py m3-results-task1
-python milestone3/analyze_task1.py m3-results-task1
+python milestone3/run_task1.py runs/m3-task1
+python milestone3/analyze_task1.py runs/m3-task1
 ```
 
 | Workload | 0.25 GiB: LRU / FIFO / LFU | 1 GiB: LRU / FIFO / LFU | Best |
@@ -53,7 +54,7 @@ its own timing and `chat-`/`agent-`/`api-` request IDs.
 `mix_full` has every request; `mix_balanced` keeps every 4th API request.
 
 ```bash
-python milestone3/mix.py m3-results-task1 m3-results-task2
+python milestone3/mix.py runs/m3-task1 runs/m3-task2
 ```
 
 **Offline simulator (`offline.py`)**: replays a trace against a block-level
@@ -64,11 +65,11 @@ run-to-run noise is about 0.003). Use it to try policies, then confirm the
 final ones on the engine.
 
 ```bash
-python milestone3/offline.py m3-results-task2/mix_full-trace.json --blocks 1365 5461
+python milestone3/offline.py runs/m3-task2/mix_full-trace.json --blocks 1365 5461
 ```
 
 On the mixed traces no baseline wins everywhere: LRU keeps chat and agent
 history, LFU keeps hot API prefixes, and the overall winner changes with the
 mix and cache size. That gap is what the Task 2 policy should close.
 
-Results go to `m3-results-task1/` and `m3-results-task2/` (gitignored).
+Results go to `runs/m3-task1/` and `runs/m3-task2/` (gitignored).

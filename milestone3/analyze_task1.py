@@ -1,7 +1,7 @@
 """M3 Task 1: hit rates per workload and policy, plus each workload's reuse
 pattern (the quantities Task 2 asks about).
 
-    python milestone3/analyze_task1.py m3-results-task1
+    python milestone3/analyze_task1.py runs/m3-task1
 """
 import argparse
 import csv

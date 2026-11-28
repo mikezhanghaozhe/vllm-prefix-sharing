@@ -7,7 +7,7 @@ API traffic is ~3x the other two combined, so two mixes are built:
 - mix_balanced: every 4th API request (same timestamps), so each workload
                 contributes a similar number of requests.
 
-    python milestone3/mix.py m3-results-task1 m3-results-task2
+    python milestone3/mix.py runs/m3-task1 runs/m3-task2
 """
 import argparse
 import json

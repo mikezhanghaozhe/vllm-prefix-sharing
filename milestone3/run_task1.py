@@ -4,7 +4,7 @@ Controlled setup: every workload uses the same block size, cache sizes,
 context limit and (for workloads without timestamps) the same Poisson rates.
 Only the workload and the eviction policy change.
 
-    python milestone3/run_task1.py m3-results-task1
+    python milestone3/run_task1.py runs/m3-task1
 """
 import argparse
 import asyncio

@@ -14,8 +14,8 @@ import httpx
 # Simulated KV cache memory (GiB) for the size sweep, run with every policy.
 # Every size must hold one --context-length request (0.125 GiB = 10,912 tokens).
 CACHE_SIZES_GIB = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
-# Block sizes are compared at a size where blocks get evicted.
-BLOCK_SWEEP_GIB = 0.25
+# Block sizes are compared without eviction (8 GiB) and with eviction (0.25 GiB).
+BLOCK_SWEEP_GIB = [8.0, 0.25]
 POLICIES = ["LRU", "FIFO", "LFU"]
 
 
@@ -163,7 +163,8 @@ def main():
         cases += [(f"mem{memory}_{policy.lower()}", memory, 16, policy)
                   for memory in CACHE_SIZES_GIB for policy in POLICIES
                   if (memory, policy) != (8.0, "LRU")]
-        cases += [(f"block_{size}", BLOCK_SWEEP_GIB, size, "LRU") for size in (8, 32)]
+        cases += [(f"block_{size}_mem{memory}", memory, size, "LRU")
+                  for memory in BLOCK_SWEEP_GIB for size in (8, 32)]
 
     async def run():
         # Each case has its own server, port and output folder, so cases can overlap.

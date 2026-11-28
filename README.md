@@ -1,16 +1,20 @@
-# vLLM Prefix Sharing
+# A study of prefix sharing in LLM serving (vLLM v0)
 
-This project replays recorded language-model responses through the vLLM v0
-scheduler and KV cache on a CPU machine. Milestone 1 verifies the trace-driven
-simulator through the online API. Milestone 2 uses it to measure prefix sharing
-on single-turn and multi-turn ShareGPT workloads.
+We research on factors and policies affecting prefix sharing in vLLM, v0 (commit: 94d545a1a18e20ea8763a6760194589b8a3c9065). 
 
-## 1. Install the project
+There are three major milestones: 1. replace GPU with a **trace-driven simulator** 2. create a client server sending request (ShareGPT data) to vLLM, and test different factors' influences. 3. research on the best policy for mixed workload. 
 
-Use a Linux shell or WSL2 with `uv`, `curl`, and internet access. Open a
-terminal in the submitted repository root, where `setup.py` is located.
-The first run downloads model configuration and tokenizer files from
-Hugging Face. The simulator runs without loading model weights.
+
+| Milestone | What | Where |
+| --- | --- | --- |
+| 1 | Trace-driven simulator behind vLLM's online API | [milestone1/README.md](milestone1/README.md) |
+| 2 | Prefix sharing on ShareGPT (single- vs multi-turn; cache size, block size, eviction policy) | [milestone2/README.md](milestone2/README.md), results in [m2-results/](m2-results/README.md) |
+
+## 1. Setup
+
+Needs macOS or Linux, [`uv`](https://docs.astral.sh/uv/) and internet access
+(tokenizers and the dataset are downloaded; no model weights are needed). Run
+everything from the repository root.
 
 ```bash
 uv venv --python 3.12 --seed
@@ -20,99 +24,74 @@ uv pip install "pytest==8.3.3" "pytest-asyncio==0.24.0" httpx matplotlib
 python -c "import vllm; print(vllm.__version__)"
 ```
 
-## 2. Milestone 1 — Verify the online simulator
+- **Python 3.12:** this vLLM commit supports 3.9–3.12 ([installation.rst](https://github.com/vllm-project/vllm/blob/94d545a1a18e20ea8763a6760194589b8a3c9065/docs/source/getting_started/installation.rst#L13)), and `torch==2.5.1` has no 3.13 build.
+- **transformers==4.47.1:** vLLM only requires `>= 4.45.2`, which now resolves to 5.x and disables PyTorch support with torch 2.5.1. 4.47.1 is from the same time as this commit.
 
-Run the simulator tests from the repository root. These cover trace replay,
-continuous batching, prefix caching, preemption, and the online endpoints.
+## 2. Milestone 1: the simulator
+
+**Tests**:
 
 ```bash
-VLLM_FORCE_SIMULATOR=1 VLLM_USE_V1=0 python -m pytest tests/simulator -q \
-  -k 'not test_online_replay_reports_exact_shared_prefix'
+VLLM_FORCE_SIMULATOR=1 python -m pytest -q tests/simulator tests/core/block/test_prefix_caching_block.py
 ```
 
-To see the online replay directly, create a one-line trace and start the server.
+**Demo:** start a server on a one-line trace, then send the prompt from a
+second terminal.
 
+In one terminal:
 ```bash
-cat > m1-demo.jsonl <<'TRACE'
-{"prompt":"The quick brown fox","response":" jumps over the lazy dog."}
-TRACE
-
-VLLM_FORCE_SIMULATOR=1 VLLM_USE_V1=0 python -m vllm.entrypoints.openai.api_server \
-  --model facebook/opt-125m --host 127.0.0.1 --port 8000 \
-  --simulator-trace m1-demo.jsonl --enable-prefix-caching
+mkdir -p data
+echo '{"prompt": "The quick brown fox", "response": " jumps over the lazy dog."}' > data/m1-demo.jsonl
+VLLM_FORCE_SIMULATOR=1 python -m vllm.entrypoints.openai.api_server \
+  --model facebook/opt-125m --port 8000 --simulator-trace data/m1-demo.jsonl --enable-prefix-caching
 ```
 
-Once the server is ready, run this request in a second terminal.
-
+Then in a different terminal:
 ```bash
-curl -sS http://127.0.0.1:8000/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"facebook/opt-125m","prompt":"The quick brown fox","max_tokens":32}'
+curl -s http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model": "facebook/opt-125m", "prompt": "The quick brown fox", "max_tokens": 32}'
 ```
 
-The response should contain `"text":" jumps over the lazy dog."` in its first
-choice. Press **Ctrl+C** in the server terminal when finished.
+The reply's `text` is `" jumps over the lazy dog."`. 
 
-## 3. Milestone 2 — Replay ShareGPT and sweep the cache parameters
-
-Return to the repository root with the virtual environment active. Download
-the ShareGPT JSON file and prepare a trace.
+## 3. Milestone 2: prefix sharing on ShareGPT
 
 ```bash
-curl -fL https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json \
-  -o ShareGPT_V3_unfiltered_cleaned_split.json
-
-python milestone2/prepare.py ShareGPT_V3_unfiltered_cleaned_split.json sharegpt-trace.json \
+# 1. Download ShareGPT and build the trace (100 conversations, about a minute)
+mkdir -p data runs
+curl -fL -o data/ShareGPT_V3_unfiltered_cleaned_split.json \
+  https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json
+python milestone2/prepare.py data/ShareGPT_V3_unfiltered_cleaned_split.json data/sharegpt-trace.json \
   --count 100 --seed 42 --start-rate 2.0 --think-rate 0.2 --context 8192
+# → Selected 100 conversations, 66 with follow-ups. Cut 0 conversations at the
+#   8192-token limit. Skipped 1 invalid conversations.
+
+# 2. Sanity check: turn 2 of a real conversation reuses turn 1's blocks
+python milestone2/check_conversation.py data/sharegpt-trace.json runs/m2-sanity
+# → ShareGPT row ...: expected N hit blocks, observed N.
+
+# 3. Run the real sweep (50 server runs in real time, about 1.7 h), then analyze
+python milestone2/run.py data/sharegpt-trace.json runs/m2-sweep
+python milestone2/analyze.py runs/m2-sweep
 ```
 
-The prepared trace uses the Qwen2.5-0.5B-Instruct chat template. Both workloads
-use the same conversations and conversation start times. Single-turn replay
-sends only the first turn. For ShareGPT, conversation start times are a
-Poisson process with `--start-rate` conversations per second. Each follow-up is
-sent after the previous response finishes plus an exponential think time with
-Poisson rate `--think-rate` per second. User messages with numeric `timestamp` values in seconds use their recorded
-offsets from the earliest selected turn. Regenerate older prepared traces.
+For a quick check, add `--baseline-only` to `run.py` (2 runs, about 4 min).
+Each case starts its own simulator server; if one fails, see its `server.log`.
+`run.py` won't overwrite an existing case folder, so use a new folder for each run.
 
-Check one real conversation before running the sweep:
+**What is committed:** code, docs, and `m2-results/` (its README and figures).
+Downloads and traces go in `data/`, run outputs in `runs/`: both are ignored by
+git. To update the committed results, copy the four figures from your run
+folder into `m2-results/` and update `m2-results/README.md`.
 
-```bash
-python milestone2/check_conversation.py sharegpt-trace.json m2-sanity
-```
+**Results** are in [`m2-results/`](m2-results/README.md), made with these
+commands. A rerun gives the same numbers up to small timing noise (about 0.003
+in mean hit fraction); `analyze.py` also writes them to `summary.csv`.
 
-The warm run sends the first two turns of one conversation and checks that the
-second turn hits the physical block IDs and hashes the first turn cached,
-including blocks filled during decoding. Inspect its `cache.jsonl`.
-
-Run the experiments and analyze the results. The runner starts a fresh local
-server for each case and checks the completion reason and reported output length.
-
-```bash
-python milestone2/run.py sharegpt-trace.json m2-results
-python milestone2/analyze.py m2-results
-```
-
-The full run compares single-turn and multi-turn workloads. It sweeps 7 KV
-cache sizes (0.125–8 GiB) for LRU, FIFO and LFU eviction, plus block sizes
-8, 16 and 32 at 0.25 GiB (46 server runs). LFU
-breaks ties by evicting the deepest block first (like vLLM's LRU), while FIFO
-evicts strictly by admission order. For a quicker check,
-pass `--baseline-only` to `run.py`. Use a new output directory for each run.
-If a case fails, check its `server.log` under the output directory.
-
-| Output under `m2-results/` | What to inspect |
+| File | Shows |
 | --- | --- |
-| `baseline_cdfs.png` | Baseline distributions of cached prompt fraction, hits per block (symlog axis), and time between hits within a cache residency |
-| `cache_size_sweep.png` | Mean cached prompt fraction against KV cache size in blocks, one line per eviction policy |
-| `block_size.png` | Mean cached prompt fraction for block sizes 8, 16 and 32 (0.25 GiB, LRU) |
-| `hit_by_turn.png` | Mean cached prompt fraction by turn number in the multi-turn baseline |
-| `summary.csv` | Request counts, configurations, `num_gpu_blocks`, mean cached prompt fraction, and `token_weighted_hit_rate` for each case |
-| `*/request_metrics.csv`, `*/block_metrics.csv`, `*/reuse_gaps.csv` | Individual measurements behind the plots |
-
-To check the M2 allocator and online replay tests directly, run:
-
-```bash
-VLLM_FORCE_SIMULATOR=1 VLLM_USE_V1=0 python -m pytest -q \
-  tests/core/block/test_prefix_caching_block.py \
-  tests/simulator/test_simulator.py::test_online_replay_reports_exact_shared_prefix
-```
+| `README.md` | Settings and result tables (every case) |
+| `baseline_cdfs.png` | Baseline (8 GiB, block 16, LRU): CDFs of hit fraction per request, hits per block, reuse gap |
+| `cache_size_sweep.png` | Mean hit fraction vs cache size, per policy (LRU, FIFO, LFU) |
+| `block_size.png` | Mean hit fraction vs block size (8, 16, 32), with and without eviction |
+| `hit_by_turn.png` | Mean hit fraction by conversation turn |

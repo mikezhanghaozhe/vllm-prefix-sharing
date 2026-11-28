@@ -1,9 +1,9 @@
 """M3 Task 2: compare eviction policies offline on the single and mixed traces.
 
-Raw per-policy results go to m3-results-task2/offline/<policy>.csv (gitignored).
+Raw per-policy results go to runs/m3-task2/offline/<policy>.csv (gitignored).
 The final table and plot go to milestone3/findings/task2/.
 
-    python milestone3/task2_offline.py m3-results-task1 m3-results-task2
+    python milestone3/task2_offline.py runs/m3-task1 runs/m3-task2
 """
 import argparse
 import csv
