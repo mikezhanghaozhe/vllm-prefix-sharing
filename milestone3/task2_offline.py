@@ -14,7 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import offline  # noqa: E402
 
-POLICIES = ["LRU", "FIFO", "LFU", "ProtectReused", "APIFirst", "OneShotAPIFirst", "Belady"]
+POLICIES = ["LRU", "FIFO", "LFU", "ProtectReused", "APIFirst", "OneShotAPIFirst",
+            "ClassOdds", "ClassOddsTiming", "LeCaR", "Belady"]
 BLOCKS = [1365, 5461]   # 0.25 GiB and 1 GiB at block size 16
 FINDINGS = Path(__file__).resolve().parent / "findings" / "task2"
 
