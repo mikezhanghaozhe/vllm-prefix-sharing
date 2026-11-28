@@ -109,6 +109,35 @@ def test_repeated_prompts_are_served_in_trace_order(tmp_path, tokenizer):
     assert sim.next_token("3", ids, 0) == tokenizer.eos_token_id
 
 
+def test_request_id_entries_keep_identical_prompts_apart(tmp_path, tokenizer):
+    """Two entries share a prompt but not a response. Matching by prompt
+    would give the request that arrives first the first entry's response;
+    matching by request ID gives each request its own, in any order."""
+    prompt = tokenizer.encode("hello")
+    path = write_trace(tmp_path / "t.jsonl", [
+        {"request_id": "cmpl-a-0", "prompt_token_ids": prompt,
+         "response_token_ids": [11, 12]},
+        {"request_id": "cmpl-b-0", "prompt_token_ids": prompt,
+         "response_token_ids": [21, 22, 23]},
+    ])
+    sim = Simulator(path, tokenizer)
+    # B arrives before A, the reverse of trace order.
+    assert [sim.next_token("cmpl-b-0", prompt, i) for i in range(3)] == \
+        [21, 22, 23]
+    assert [sim.next_token("cmpl-a-0", prompt, i) for i in range(2)] == \
+        [11, 12]
+
+
+def test_request_id_entry_rejects_wrong_prompt(tmp_path, tokenizer):
+    path = write_trace(tmp_path / "t.jsonl", [
+        {"request_id": "cmpl-a-0", "prompt_token_ids": tokenizer.encode("hi"),
+         "response_token_ids": [11]},
+    ])
+    sim = Simulator(path, tokenizer)
+    with pytest.raises(ValueError, match="prompt mismatch"):
+        sim.next_token("cmpl-a-0", tokenizer.encode("bye"), 0)
+
+
 def test_unknown_prompt_finishes_immediately(tokenizer, trace_path):
     sim = Simulator(trace_path, tokenizer)
     ids = tokenizer.encode("not in the trace")

@@ -12,11 +12,19 @@ Trace format: one JSON object per line, either
     {"prompt": "<text>", "response": "<text>"}
     {"messages": [{"role": "user", "content": "..."}], "response": "<text>"}
     {"prompt_token_ids": [...], "response_token_ids": [...]}
+    {"request_id": "<engine ID>", "prompt_token_ids": [...],
+     "response_token_ids": [...]}
 "prompt" entries match requests to /v1/completions and "messages" entries
 match requests to /v1/chat/completions. "prompt_token_ids" entries match
 /v1/completions requests whose prompt is that token-ID list. Prompts are
 tokenized the same way those endpoints tokenize them, so a request matches its
 entry exactly.
+
+An entry with a "request_id" is matched by that ID only, and its prompt must
+equal the request's. Use it when the same prompt appears more than once with
+different responses: matching by prompt hands those out in trace order, so a
+request could get another request's response. The ID is the one the engine
+sees, e.g. "cmpl-<X-Request-Id>-0" for /v1/completions.
 """
 import json
 from collections import deque
@@ -52,6 +60,12 @@ class Simulator:
         # and _trace[(2, 42891)] is now empty.
         self._responses: Dict[str, List[int]] = {}
 
+        # request_id -> (prompt token ids, response token ids) for entries
+        # that carry a "request_id". Checked before _trace, so a request gets
+        # its own response even if another entry has the same prompt.
+        # Example: {"cmpl-m2-394-0-0": ((151644, 8948, ...), [95456, 0, ...])}
+        self._by_request_id: Dict[str, Tuple[Tuple[int, ...], List[int]]] = {}
+
         if trace_path is not None:
             with open(trace_path) as f:
                 for line in f:
@@ -62,6 +76,13 @@ class Simulator:
     def add_trace_entry(self, entry: dict) -> None:
         """Load the provided response in memory. Initially, all responses are associated with
         the prompt token tuple. self._responses are gradually filled outside later."""
+        if "request_id" in entry:
+            request_id = entry["request_id"]
+            if request_id in self._by_request_id:
+                raise ValueError(f"Duplicate trace request ID: {request_id}")
+            self._by_request_id[request_id] = (
+                tuple(entry["prompt_token_ids"]), entry["response_token_ids"])
+            return
         if "prompt_token_ids" in entry:
             # Already tokenized; vLLM uses a token-ID prompt as is.
             self._trace.setdefault(tuple(entry["prompt_token_ids"]),
@@ -91,13 +112,23 @@ class Simulator:
         # When simulating the first output token, the request_id has not been
         # assigned to response. This step associates the request_id with the response.
         if response is None:
-            responses = self._trace.get(tuple(prompt_token_ids))
-            if responses:
-                response = responses.popleft()
+            indexed = self._by_request_id.pop(request_id, None)
+            if indexed is not None:
+                # Matched by ID: the prompt must be the one in the trace.
+                prompt, response = indexed
+                if prompt != tuple(prompt_token_ids):
+                    raise ValueError(
+                        f"Trace prompt mismatch for {request_id}")
             else:
-                logger.warning("Simulator: request %s is not in the trace.",
-                               request_id)
-                response = []
+                # No ID entry: hand out this prompt's responses in trace order.
+                responses = self._trace.get(tuple(prompt_token_ids))
+                if responses:
+                    response = responses.popleft()
+                else:
+                    logger.warning(
+                        "Simulator: request %s is not in the trace.",
+                        request_id)
+                    response = []
             self._responses[request_id] = response
 
         # If we reach the end of the response, return EOS.

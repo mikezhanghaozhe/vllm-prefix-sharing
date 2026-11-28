@@ -100,7 +100,11 @@ async def run_case(path, trace, workload, memory, block_size, policy, *, num_blo
         for conv in trace["conversations"]:
             turns = conv["turns"][:1] if workload == "single" else conv["turns"]
             for turn in turns:
-                handle.write(json.dumps(turn) + "\n")
+                # Match each request by the ID vLLM gives it (X-Request-Id
+                # "m2-1-0" becomes "cmpl-m2-1-0-0"), so identical prompts
+                # with different responses can't swap responses.
+                entry = dict(turn, request_id=f"cmpl-{turn['request_id']}-0")
+                handle.write(json.dumps(entry) + "\n")
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
