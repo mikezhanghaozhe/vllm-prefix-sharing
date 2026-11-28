@@ -376,6 +376,20 @@ def _open_log(path):
     return open(path, "a", buffering=1, encoding="utf-8")
 
 
+_cache_owner_workload = None
+
+
+def set_cache_owner(request_id):
+    """Remember which request is allocating blocks, so a new cached block can be
+    tagged with its workload: "cmpl-chat-394-0-0" -> "chat"."""
+    global _cache_owner_workload
+    _cache_owner_workload = request_id.removeprefix("cmpl-").split("-")[0]
+
+
+def cache_owner_workload():
+    return _cache_owner_workload
+
+
 def record_cache_event(event, **fields):
     path = os.environ.get("VLLM_PREFIX_EXPERIMENT_LOG")
     if path:

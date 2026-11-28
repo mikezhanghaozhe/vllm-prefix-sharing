@@ -9,7 +9,7 @@ from typing import Sequence as GenericSequence
 from typing import Set, Tuple, Union
 
 from vllm.config import CacheConfig, LoRAConfig, SchedulerConfig
-from vllm.core.block.common import record_cache_event
+from vllm.core.block.common import record_cache_event, set_cache_owner
 from vllm.core.interfaces import AllocStatus, BlockSpaceManager
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -1521,6 +1521,7 @@ class Scheduler:
                 slots.
             enable_chunking (bool): True if chunked prefill is enabled.
         """
+        set_cache_owner(seq_group.request_id)
         is_prefill: bool = seq_group.is_prefill()
         num_lookahead_slots: int = self._get_num_lookahead_slots(
             is_prefill, enable_chunking)
