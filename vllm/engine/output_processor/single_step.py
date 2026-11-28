@@ -1,6 +1,7 @@
 from typing import List
 
 from vllm.config import SchedulerConfig
+from vllm.core.evictor import workload_of
 from vllm.core.scheduler import Scheduler
 from vllm.engine.output_processor.interfaces import (
     SequenceGroupOutputProcessor)
@@ -131,4 +132,7 @@ class SingleStepOutputProcessor(SequenceGroupOutputProcessor):
         )
         if seq.is_finished():
             for scheduler in self.scheduler:
+                # Most finished requests are freed here, not in the scheduler.
+                scheduler.block_manager.tag_blocks(
+                    seq, workload_of(seq_group.request_id))
                 scheduler.free_seq(seq)

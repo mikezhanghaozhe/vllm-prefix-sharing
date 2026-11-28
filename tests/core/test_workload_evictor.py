@@ -71,3 +71,27 @@ def test_scheduler_tags_blocks(monkeypatch):
     assert isinstance(evictor, WorkloadAwareEvictor) and evictor.num_blocks
     assert all(evictor.workload[block] == "agent"
                for block in evictor.free_table)
+
+
+def test_finished_requests_tag_blocks(monkeypatch):
+    # Most requests finish in the engine's output processor, not through the
+    # scheduler, so check tagging end to end.
+    from collections import Counter
+
+    from vllm import EngineArgs, LLMEngine, SamplingParams, TokensPrompt
+
+    monkeypatch.setenv("VLLM_PREFIX_EVICTION_POLICY", "WORKLOAD")
+    engine = LLMEngine.from_engine_args(EngineArgs(
+        model="facebook/opt-125m", enable_prefix_caching=True, block_size=16,
+        max_model_len=512, simulator_kv_cache_memory_gb=0.0625))
+    for request_id, start in (("cmpl-agent@1-0-0", 1000),
+                              ("cmpl-coding@2-0-0", 2000)):
+        engine.add_request(
+            request_id,
+            TokensPrompt(prompt_token_ids=list(range(start, start + 64))),
+            SamplingParams(max_tokens=20, ignore_eos=True))
+    while engine.has_unfinished_requests():
+        engine.step()
+    evictor = engine.scheduler[0].block_manager.block_allocator._allocators[
+        Device.GPU].evictor
+    assert Counter(evictor.queue_of.values()) == {"agent": 5, "coding": 5}
