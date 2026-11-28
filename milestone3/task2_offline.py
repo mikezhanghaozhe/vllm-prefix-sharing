@@ -15,7 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import offline  # noqa: E402
 
 POLICIES = ["LRU", "FIFO", "LFU", "ProtectReused", "APIFirst", "OneShotAPIFirst",
-            "ClassOdds", "ClassOddsTiming", "LeCaR", "Belady"]
+            "ClassOdds", "ClassOddsTiming", "LeCaR", "Grace0.5", "Grace1", "Grace2",
+            "NormalizedIdle", "SharedFirst", "EqualQuota", "ARC", "LeCaR3", "Belady"]
+PLOT = ["LRU", "LFU", "OneShotAPIFirst", "Grace0.5", "SharedFirst", "LeCaR", "LeCaR3", "Belady"]
 BLOCKS = [1365, 5461]   # 0.25 GiB and 1 GiB at block size 16
 FINDINGS = Path(__file__).resolve().parent / "findings" / "task2"
 
@@ -68,12 +70,12 @@ def main():
     fig, axes = plt.subplots(1, len(panels), figsize=(4.2 * len(panels), 4),
                              layout="constrained", sharey=True)
     scopes = ["all", "chat", "agent", "api"]
-    width = 0.8 / len(POLICIES)
+    width = 0.8 / len(PLOT)
     for ax, (trace, blocks) in zip(axes, panels):
-        for i, policy in enumerate(POLICIES):
+        for i, policy in enumerate(PLOT):
             values = {r["scope"]: r["mean_hit_fraction"] for r in table
                       if r["trace"] == trace and r["blocks"] == blocks and r["policy"] == policy}
-            ax.bar([k + (i - len(POLICIES) / 2 + 0.5) * width for k in range(len(scopes))],
+            ax.bar([k + (i - len(PLOT) / 2 + 0.5) * width for k in range(len(scopes))],
                    [values[s] for s in scopes], width=width, label=policy,
                    hatch="//" if policy == "Belady" else None,
                    color="white" if policy == "Belady" else None, edgecolor="black" if policy == "Belady" else None)

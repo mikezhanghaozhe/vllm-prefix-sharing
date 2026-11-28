@@ -65,5 +65,47 @@ What each aspect does:
   still wins**: there, keeping hot API prefixes matters most.
 - **Headroom remains.** Belady is 0.06–0.12 above the best policy.
 
+### Round 3: ideas aimed at the remaining gap
+
+Where OneShotAPIFirst loses (full mix, 5461 blocks): 23,130 of 24,709 evicted
+blocks that were needed again are API blocks never reused yet, and 15,773 of
+those had been idle under 0.5 s. With the small balanced cache, the losses are
+chat and agent history idle under 10 s (about one think time): not enough room.
+
+| Policy | Idea | Uses |
+| --- | --- | --- |
+| Grace0.5 / 1 / 2 | OneShotAPIFirst, but a never-reused API block goes first only after τ s idle | tag, hits, idle time |
+| NormalizedIdle | evict the block idle for the most "typical reuse gaps" of its workload (chat 4.5 s, agent 3.2 s, API 0.16 s, from Task 1) | tag + Task 1 gaps |
+| SharedFirst | protect blocks reused by another conversation; LRU otherwise | conversation ID |
+| EqualQuota | each workload gets a third of the cache; evict from the one most over its share | tag |
+| ARC | classic: not-yet-reused vs reused lists, target size learned from ghost lists | nothing |
+| LeCaR3 | LeCaR with three experts: LRU, LFU, OneShotAPIFirst | tag (via the third expert) |
+
+| Mix, blocks | OneShotAPIFirst | LeCaR | Grace0.5 | Grace2 | NormalizedIdle | SharedFirst | EqualQuota | ARC | LeCaR3 | Belady |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| balanced, 1365 | 0.382 | 0.379 | 0.380 | 0.337 | 0.338 | 0.345 | 0.358 | 0.315 | **0.399** | 0.537 |
+| balanced, 5461 | 0.558 | **0.575** | 0.564 | 0.573 | 0.541 | 0.551 | 0.548 | 0.544 | 0.574 | 0.638 |
+| full, 1365 | 0.348 | 0.347 | 0.318 | 0.201 | 0.289 | 0.361 | 0.302 | 0.343 | 0.348 | 0.465 |
+| full, 5461 | 0.484 | 0.483 | 0.497 | 0.484 | 0.439 | 0.465 | 0.447 | 0.473 | **0.502** | 0.581 |
+
+(LFU is still best at full, 1365: 0.367.)
+
+- **A grace period helps only when there is room for it.** With the large cache,
+  Grace raises the full mix from 0.484 to 0.497 (τ = 0.5 s) and the balanced mix
+  from 0.558 to 0.573 (τ = 2 s). With the small cache, keeping new API blocks
+  around pushes chat and agent history out instead (full, 1365: 0.348 → 0.201
+  at τ = 2 s). The right τ depends on cache pressure.
+- **One typical gap per workload (NormalizedIdle) is too coarse.** It keeps chat
+  and agent well, but API's 0.16 s gap makes even hot API prefixes look stale
+  after a short pause, so API drops (full, 5461: 0.344 vs LRU 0.417).
+- **Protecting prefixes shared across conversations (SharedFirst) helps API**
+  (best API hit rates, close to LFU overall at full, 1365) **but not chat**,
+  whose value is in its own history.
+- **Static equal shares (EqualQuota) and ARC don't beat LRU-based rules.**
+- **Learning over the hand rule works best: LeCaR3** is best or within 0.001 of
+  the best in 3 of 4 cases, and clearly above both LeCaR and OneShotAPIFirst in
+  2 of them (balanced 1365, full 5461). It learns when to follow the hand rule
+  and when to fall back to LRU or LFU.
+
 Reproduce: `python milestone3/task2_offline.py m3-results-task1 m3-results-task2`
-(about 20 s).
+(about 40 s).
