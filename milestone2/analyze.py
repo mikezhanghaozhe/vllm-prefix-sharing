@@ -82,8 +82,10 @@ def plot(output, summaries, baseline):
                             where="post", label=workload)
             ax.set(xlabel=label, ylabel="CDF", ylim=(0, 1.03))
             if field == "hits":
-                # Many blocks have 0 hits and a few have hundreds.
+                # Many blocks have 0 hits and a few have hundreds. Hit counts
+                # are never negative, so start the axis just below 0.
                 ax.set_xscale("symlog", linthresh=1)
+                ax.set_xlim(left=-0.3)
             if ax.lines:
                 ax.legend()
             else:
@@ -97,15 +99,26 @@ def plot(output, summaries, baseline):
     if len({row["num_gpu_blocks"] for row in sweep}) > 1:
         fig, axes = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
         for ax, workload in zip(axes, ("single", "multi")):
-            for policy, marker in (("LRU", "o"), ("FIFO", "s"), ("LFU", "^")):
+            values = []
+            for policy, marker, style in (("LRU", "o", "-"), ("FIFO", "s", "--"),
+                                          ("LFU", "^", ":")):
                 points = sorted((row["num_gpu_blocks"], row["mean_request_hit_fraction"])
                                 for row in sweep
                                 if row["workload"] == workload and row["policy"] == policy)
                 if points:
-                    ax.plot(*zip(*points), marker=marker, label=policy)
+                    ax.plot(*zip(*points), marker=marker, linestyle=style, label=policy)
+                    values += [value for _, value in points]
             ax.set_xscale("log", base=2)
+            # Tick each measured cache size instead of powers of two.
+            sizes = sorted({row["num_gpu_blocks"] for row in sweep})
+            ax.set_xticks(sizes, [f"{size:,}" for size in sizes], rotation=45)
+            ax.minorticks_off()
             ax.set(title=workload, xlabel="KV cache size (blocks)",
                    ylabel="Mean fraction of prompt prefill skipped", ylim=(0, 1))
+            if values:
+                # Zoom to the data so the policy lines separate.
+                ax.set_ylim(max(0, min(values) - 0.05), min(1, max(values) + 0.05))
+                ax.grid(alpha=0.3)
             if ax.lines:
                 ax.legend()
         fig.savefig(output / "cache_size_sweep.png", dpi=180)
