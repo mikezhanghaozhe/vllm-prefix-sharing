@@ -203,3 +203,6 @@ benchmarks/*.json
 # Linting
 actionlint
 shellcheck*/
+
+# M3 Task 1 results (large per-case logs)
+/m3-results-task1
