@@ -27,7 +27,8 @@ class Evictor(ABC):
 
 
     def admit(self, block_id: int, content_hash: int) -> None:
-        """Observe admission of a new full block."""
+        """Observe admission of a new full block (the hash is for LeCaR3's
+        ghost lists)."""
 
     def hit(self, block_id: int) -> None:
         """Observe reuse of a block by a new request."""

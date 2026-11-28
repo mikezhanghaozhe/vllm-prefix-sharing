@@ -163,6 +163,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         return block_table
 
     def allocate(self, seq_group: SequenceGroup) -> None:
+        # M3: blocks cached while allocating belong to this request's workload.
         set_cache_owner(seq_group.request_id)
 
         # Allocate self-attention block tables for decoder sequences

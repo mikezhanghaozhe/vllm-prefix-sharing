@@ -1521,6 +1521,7 @@ class Scheduler:
                 slots.
             enable_chunking (bool): True if chunked prefill is enabled.
         """
+        # M3: decoding fills new blocks too; tag them with this request's workload.
         set_cache_owner(seq_group.request_id)
         is_prefill: bool = seq_group.is_prefill()
         num_lookahead_slots: int = self._get_num_lookahead_slots(
