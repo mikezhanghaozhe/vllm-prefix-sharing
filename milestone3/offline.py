@@ -10,9 +10,12 @@ Model of vLLM v0 prefix caching:
   * a block is the chained hash of its 16 tokens and every token before it;
     a request hits the longest run of cached blocks from its first block;
   * when a request arrives its prompt blocks are pinned (reused if cached,
-    else computed); when it finishes, the blocks filled while decoding
-    (prompt + response minus the last token, as in the engine) are added
-    and all its blocks are released to the evictable pool;
+    else computed); while it decodes, each block of prompt + response
+    (minus the last token, as in the engine) is cached and pinned when it
+    fills, at a steady rate between the request's start and finish; when it
+    finishes all its blocks are released to the evictable pool;
+  * every running request also holds one partly filled block, which takes a
+    slot but is never cached;
   * the cache holds `capacity` blocks; a new block takes a free slot or
     evicts a pool block chosen by the policy; if every block is pinned the
     new block is not cached (counted as overflow).
@@ -47,12 +50,23 @@ INF = float("inf")
 
 
 class Req:
-    __slots__ = ("idx", "conv", "wl", "t0", "t1", "plen", "prompt", "resp")
+    __slots__ = ("idx", "conv", "wl", "t0", "t1", "plen", "rlen", "prompt",
+                 "resp")
 
-    def __init__(self, idx, conv, wl, t0, t1, plen, prompt, resp):
+    def __init__(self, idx, conv, wl, t0, t1, plen, prompt, resp, rlen=0):
         self.idx, self.conv, self.wl = idx, conv, wl
-        self.t0, self.t1, self.plen = t0, t1, plen
+        self.t0, self.t1, self.plen, self.rlen = t0, t1, plen, rlen
         self.prompt, self.resp = prompt, resp  # block hashes
+
+    def fill_times(self, block_size):
+        """When each block in self.resp fills: decoding computes one token
+        per step at a steady rate from t0 to t1."""
+        span = self.t1 - self.t0
+        steps = max(self.rlen - 1, 1)  # tokens whose KV is computed
+        n_prompt = len(self.prompt)
+        return [self.t0 + span * min(1.0, ((n_prompt + k + 1) * block_size
+                                           - self.plen) / steps)
+                for k in range(len(self.resp))]
 
 
 def chain_hashes(tokens, block_size):
@@ -103,7 +117,8 @@ def load_requests(trace, timing_dir, block_size):
             t0, t1 = times[key]
             reqs.append(Req(len(reqs), conv["source_id"], conv["workload"],
                             t0, t1, len(prompt), hashes[:n_prompt],
-                            hashes[n_prompt:]))
+                            hashes[n_prompt:],
+                            len(turn["response_token_ids"])))
     return reqs
 
 
@@ -142,6 +157,7 @@ class Cache:
         self.next_use = next_use
         self.evictions = 0
         self.overflow = 0
+        self.reserved = 0  # partly filled blocks of running requests
         self._ver = 0  # global, so a stale heap entry never matches
         self._order = 0
         self.roots = W.RootClasses()
@@ -217,14 +233,22 @@ class Cache:
             if self._valid(entry):
                 return entry[2]
 
+    def _make_room(self, now):
+        """Free one slot, evicting if the cache is full. False if every
+        block is pinned."""
+        if len(self.blocks) + self.reserved < self.capacity:
+            return True
+        if self.n_pool == 0:
+            return False
+        del self.blocks[self._victim(now)]
+        self.n_pool -= 1
+        self.evictions += 1
+        return True
+
     def _insert(self, h, depth, parent, req, root, now):
-        if len(self.blocks) >= self.capacity:
-            if self.n_pool == 0:
-                self.overflow += 1
-                return None
-            del self.blocks[self._victim(now)]
-            self.n_pool -= 1
-            self.evictions += 1
+        if not self._make_room(now):
+            self.overflow += 1
+            return None
         if parent is None:
             self.roots.observe(h)
         self._order += 1
@@ -236,9 +260,11 @@ class Cache:
 
     # --- requests ----------------------------------------------------------
     def arrive(self, req, now):
-        """-> (hit blocks, hashes pinned for the request)."""
+        """-> (hit blocks, run state passed to decode() and finish())."""
         hit, contiguous = 0, True
         pinned = []
+        tail = self._make_room(now)  # the request's partly filled block
+        self.reserved += tail
         root = req.prompt[0] if req.prompt else None
         parent = None
         for depth, h in enumerate(req.prompt):
@@ -260,24 +286,29 @@ class Cache:
                 b.ref += 1
                 pinned.append(h)
             parent = h
-        return hit, pinned
+        return hit, {"pinned": pinned, "done": 0, "tail": tail}
 
-    def finish(self, req, pinned, now):
+    def decode(self, req, state, upto, now):
+        """Blocks req.resp[:upto] have filled: cache and pin the new ones."""
         root = req.prompt[0] if req.prompt else (req.resp[0] if req.resp else None)
-        parent = req.prompt[-1] if req.prompt else None
-        depth = len(req.prompt)
-        for h in req.resp:
+        pinned = state["pinned"]
+        for k in range(state["done"], upto):
+            h = req.resp[k]
+            parent = req.resp[k - 1] if k else (req.prompt[-1] if req.prompt else None)
             b = self.blocks.get(h)
             if b is None:
-                b = self._insert(h, depth, parent, req, root, now)
+                b = self._insert(h, len(req.prompt) + k, parent, req, root, now)
             elif b.ref == 0:
                 self._pool_remove(b, now)
             if b is not None:
                 b.ref += 1
                 pinned.append(h)
-            parent = h
-            depth += 1
-        for h in pinned:
+        state["done"] = max(state["done"], upto)
+
+    def finish(self, req, state, now):
+        self.decode(req, state, len(req.resp), now)
+        self.reserved -= state["tail"]
+        for h in state["pinned"]:
             b = self.blocks.get(h)
             if b is None:
                 continue
@@ -297,22 +328,40 @@ def next_use_index(reqs):
 
 def simulate(reqs, capacity, policy, block_size, next_use=None):
     cache = Cache(capacity, policy, next_use)
+    # At the same time: finishes (free blocks), then arrivals, then decode
+    # steps. finish() adds any blocks a decode event hasn't yet, so a
+    # request's own events can't come out of order.
+    FINISH, ARRIVE, DECODE = 0, 1, 2
     events = []
     for req in reqs:
-        events.append((req.t0, 1, req.idx))
-        events.append((req.t1, 0, req.idx))  # a finish before an arrival at t
+        events.append((req.t0, ARRIVE, req.idx, 0))
+        events.append((req.t1, FINISH, req.idx, 0))
+        for k, t in enumerate(req.fill_times(block_size)):
+            events.append((t, DECODE, req.idx, k + 1))
     events.sort()
-    pinned = {}
+    running = {}
     hit_tokens = defaultdict(float)
     prompt_tokens = defaultdict(float)
-    for t, kind, i in events:
+    started = set()
+
+    def start(req, t):
+        started.add(req.idx)
+        hit, running[req.idx] = cache.arrive(req, t)
+        hit_tokens[req.wl] += hit * block_size
+        prompt_tokens[req.wl] += req.plen
+
+    for t, kind, i, upto in events:
         req = reqs[i]
-        if kind == 1:
-            hit, pinned[i] = cache.arrive(req, t)
-            hit_tokens[req.wl] += hit * block_size
-            prompt_tokens[req.wl] += req.plen
+        if kind == ARRIVE:
+            if i not in started:
+                start(req, t)
+        elif kind == DECODE:
+            if i in running:
+                cache.decode(req, running[i], upto, t)
         else:
-            cache.finish(req, pinned.pop(i, []), t)
+            if i not in started:  # finished at the instant it started
+                start(req, t)
+            cache.finish(req, running.pop(i), t)
     total = sum(prompt_tokens.values())
     out = {"policy": policy, "capacity_blocks": capacity,
            "capacity_tokens": capacity * block_size,

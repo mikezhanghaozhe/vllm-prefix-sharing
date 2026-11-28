@@ -281,6 +281,30 @@ def test_to_trace_gives_every_turn_its_timing():
     assert [c["source_index"] for c in few["conversations"]] == [0, 1]
 
 
+def test_to_trace_window_and_gap_cap():
+    rows = [
+        # starts at 5 s; steps 100 s apart (tool delays) -> capped at 30 s:
+        # sent at 5, 35, 65, 95, ... ; the 120-second window keeps 4 steps
+        *[_row(0, t, 20, workload="coding", arrival_time=5.0) if t == 0 else
+          _row(0, t, 20, workload="coding", delay=100.0) for t in range(8)],
+        # trace timestamps are kept as they are: 30 s is in, 130 s is out
+        _row(1, 0, 20, workload="api", arrival_time=30.0),
+        _row(1, 1, 20, workload="api", arrival_time=130.0),
+        _row(2, 0, 20, workload="api", arrival_time=150.0),  # starts too late
+    ]
+    trace = prepare.to_trace(rows, "x", context=1000, duration=120.0,
+                             max_gap=30.0)
+    convs = {c["source_index"]: c["turns"] for c in trace["conversations"]}
+    assert len(convs[0]) == 4 and all(t["think_s"] == 30.0 for t in convs[0][1:])
+    assert [t["arrival_s"] for t in convs[1]] == [30.0]
+    assert 2 not in convs
+    assert trace["turns_outside_window"] == 4 + 1 + 1
+    # Without a window or cap, nothing is dropped and delays are real.
+    full = prepare.to_trace(rows, "x", context=1000)
+    assert sum(len(c["turns"]) for c in full["conversations"]) == 11
+    assert full["conversations"][0]["turns"][1]["think_s"] == 100.0
+
+
 def test_chat_workload_from_a_milestone2_trace():
     import build_chat_workload as bcw
     trace = {"conversations": [
@@ -398,8 +422,25 @@ def test_belady_is_an_upper_bound():
             assert best["token_hit_rate"] >= res["token_hit_rate"] - 1e-9
 
 
+def test_offline_decode_blocks_fill_while_the_request_runs():
+    # 1 prompt block, 65 response tokens: 64 decoded = 4 blocks, filling at
+    # t = 2, 4, 6, 8 of a request running from 0 to 8.
+    long = offline.Req(0, "a", "w", 0.0, 8.0, 16, ["p"], ["r1", "r2", "r3", "r4"],
+                       rlen=65)
+    assert long.fill_times(16) == pytest.approx([2.0, 4.0, 6.0, 8.0])
+    # A request at t = 5 already hits the first two decoded blocks.
+    other = _req(1, "b", ["p", "r1", "r2", "z"], t0=5.0, t1=5.5)
+    res = offline.simulate([long, other], 100, "LRU", 16)
+    # (cached only at finish, it would hit just "p": 16 / 80)
+    assert res["token_hit_rate"] == pytest.approx(3 * 16 / (16 + 64))
+    # Those blocks take room while decoding: with 4 slots (1 prompt, 2
+    # decoded, 1 partly filled) the request at t = 5 can't cache its own.
+    res = offline.simulate([long, other], 4, "LRU", 16)
+    assert res["overflow"] > 0
+
+
 def test_offline_hits_need_a_contiguous_prefix():
-    cache = offline.Cache(3, "FIFO")
+    cache = offline.Cache(4, "FIFO")  # 3 blocks + the partly filled one
     first = _req(0, "a", ["x1", "x2", "x3"])
     _, pins = cache.arrive(first, 0.0)
     cache.finish(first, pins, 1.0)

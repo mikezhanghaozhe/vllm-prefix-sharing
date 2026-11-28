@@ -288,7 +288,11 @@ def write_markdown(rows, results):
         for app in [a for a in WORKLOAD_ORDER if any(r["app"] == a for r in task1)]:
             vals = {p: table[(app, p)]["token_hit_rate"] for p in policies
                     if (app, p) in table}
-            best = max(vals, key=vals.get) if vals else "-"
+            # Policies within 0.001 of the top share it; all of them = tie.
+            top = max(vals.values()) if vals else None
+            leaders = [p for p in policies if p in vals and vals[p] >= top - 5e-4]
+            best = ("-" if not vals else "tie" if len(leaders) == len(vals)
+                    else " / ".join(leaders))
             lines.append(f"| {app} | " + " | ".join(
                 f"{vals[p]:.3f}" if p in vals else "-" for p in policies) + f" | {best} |")
         lines += ["", "Evictions per run:", "",

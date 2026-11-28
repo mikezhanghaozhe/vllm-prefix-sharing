@@ -64,11 +64,13 @@ def policy_tag(policy):
             .replace("=", "-"))
 
 
-def load_trace(data_dir, app, spec, seed, max_sessions=None):
+def load_trace(data_dir, app, spec, args):
     file, rate, think_mean = spec
     rows = prepare.read_rows(data_dir / file)
     return prepare.to_trace(rows, app, rate=rate, think_mean=think_mean,
-                            seed=seed, max_sessions=max_sessions)
+                            seed=args.seed, max_sessions=args.max_sessions,
+                            duration=args.duration or None,
+                            max_gap=args.max_gap or None)
 
 
 def time_model_args(args):
@@ -88,7 +90,7 @@ async def run_cases(cases, args):
         by_app.setdefault((app, spec), []).append((path, policy))
 
     for (app, spec), todo in by_app.items():
-        trace = load_trace(args.data_dir, app, spec, args.seed, args.max_sessions)
+        trace = load_trace(args.data_dir, app, spec, args)
         slots = asyncio.Semaphore(args.jobs)
 
         async def one(path, policy):
@@ -124,6 +126,13 @@ def main():
     parser.add_argument("--max-sessions", type=int,
                         help="replay only the first N sessions of each "
                         "workload (quick checks; not for final numbers)")
+    parser.add_argument("--duration", type=float, default=120.0,
+                        help="measurement window per workload in seconds: only "
+                        "requests the trace sends in this window (each workload "
+                        "keeps its arrival rate); 0 = the whole trace")
+    parser.add_argument("--max-gap", type=float, default=30.0,
+                        help="cap on think times and tool delays within a "
+                        "session, in seconds; 0 = no cap")
     # Simulated GPU time of one engine step (rough numbers for a 0.5B model).
     parser.add_argument("--step-time", type=float, default=0.008)
     parser.add_argument("--prefill-time", type=float, default=5e-5,
@@ -144,7 +153,7 @@ def main():
                 continue
             policies = args.policies or (OFFLINE_POLICIES + (
                 OFFLINE_ABLATIONS if app == "mixed" else []))
-            trace = load_trace(args.data_dir, app, spec, args.seed, args.max_sessions)
+            trace = load_trace(args.data_dir, app, spec, args)
             out = args.out / "offline" / f"{app}.json"
             offline.sweep(trace, timing, OFFLINE_CAPACITIES, policies,
                           BLOCK_SIZE, out)

@@ -77,14 +77,26 @@ python milestone3/analyze.py m3-results
 ```
 
 Each engine case starts its own simulator server and replays the workload in
-real time, typically 10 to 20 minutes per case (about 33 cases). Finished
-cases are skipped, so the runner can be stopped and resumed. For a quick
-check, add `--max-sessions 20 --out m3-smoke`.
+real time. By default each workload is replayed for a 120-second window
+(`--duration`): only requests the trace sends in its first 120 s, at the
+workload's own arrival rate, so the cache sees the same load for less time.
+Think times and tool delays inside a session are capped at 30 s
+(`--max-gap`) so coding sessions keep several steps in the window. Most
+cases take 2-5 minutes; Bailian thinking and coder take 9-15 minutes each,
+because their responses run to 10K-18K tokens. The whole run (33 cases plus
+the offline sweep) took about 3 hours with `--jobs 1`. Use the same `--duration` and
+`--max-gap` for `task1`, `task2` and `offline`, so the offline sweep replays
+the requests the engine runs did. `--duration 0 --max-gap 0` replays the full
+traces instead (about 11-12 hours). Finished cases are skipped, so the runner
+can be stopped and resumed. For a quick check, add
+`--max-sessions 20 --out m3-smoke`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--cache-tokens` | 262144 | KV cache size for every engine run (block size 16) |
 | `--workloads`, `--policies` | all | Restrict Task 1 / the offline sweep |
+| `--duration` | 120 | Measurement window per workload (s); 0 = whole trace |
+| `--max-gap` | 30 | Cap on think times and tool delays within a session (s); 0 = no cap |
 | `--step-time` | 0.008 | Simulated fixed time of a step (s) |
 | `--prefill-time` | 5e-5 | Simulated time per prompt token computed (s) |
 | `--decode-time` | 1e-4 | Simulated time per decoding sequence per step (s) |
@@ -92,8 +104,10 @@ check, add `--max-sessions 20 --out m3-smoke`.
 | `--max-sessions` | all | Only the first N sessions of each workload |
 
 The offline sweep needs each workload's LRU engine run: it replays the same
-requests with that run's send and finish times. It prints the engine's and
-its own LRU hit rate at the engine's cache size as a check.
+requests with that run's prefill and finish times, filling decode blocks at
+a steady rate in between. It prints the engine's and its own LRU hit rate at
+the engine's cache size as a check; in the full run they agree within 0.01
+on every workload.
 
 ## 3. Outputs (`m3-results/`)
 
@@ -143,6 +157,12 @@ because it evicted it early.
   tokens, so vLLM's hashes reproduce the production sharing exactly. A
   10-minute window of each trace is used.
 * **Step time** is a rough model of a 0.5B model on one GPU; hits are free.
+* **Window:** each workload is measured over its first 120 s of trace time
+  (sessions keep their arrival rate; turns after the window are cut), and
+  gaps within a session are capped at 30 s. CC-Bench's real tool delays (up
+  to 300 s) are the most affected; its reuse between steps happens sooner
+  than in the logs. Blocks still cached when the window ends never get their
+  later reuses, which slightly favors policies that keep recent blocks.
 * **WARD's decay** (counts halve every 500K observations) was chosen on the
   mixed workload. Check WARD on a mix it wasn't tuned on (another seed or
   other components) before claiming it generalizes.
