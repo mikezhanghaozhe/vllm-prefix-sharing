@@ -846,16 +846,17 @@ class TestPrefixCachingBlockAllocator:
         assert allocator.evictor.ranks[second_id][0] == 1
         scheduler.abort_seq_group("2")
 
-        # LFU breaks the tie by admission order and evicts the first block.
+        # On a hit-count tie LFU evicts the deepest block, like LRUEvictor,
+        # so the first block of the prefix stays usable.
         temporary = allocator.allocate_mutable_block(None)
-        assert temporary.block_id == first_id
+        assert temporary.block_id == second_id
         allocator.free(temporary)
 
         seq, other = create_dummy_prompt("3", prompt_length=8, block_size=4)
         scheduler.add_seq_group(other)
         scheduler.schedule()
-        assert scheduler.block_manager.get_block_table(seq)[1] == second_id
-        assert allocator.evictor.ranks[second_id][0] == 1
+        assert scheduler.block_manager.get_block_table(seq)[0] == first_id
+        assert allocator.evictor.ranks[first_id][0] == 2
 
     @staticmethod
     def create_immutable_chain(

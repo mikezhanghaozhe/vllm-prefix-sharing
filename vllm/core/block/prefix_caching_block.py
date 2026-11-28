@@ -191,11 +191,12 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             extra_hash: Optional[int] = None,
             device: Optional[Device] = None) -> List[Block]:
         blocks = []
-        block = prev_block
         for token_ids in block_token_ids:
-            block = self.allocate_immutable_block(
-                block, token_ids, extra_hash=extra_hash, device=device)
-            blocks.append(block)
+            prev_block = self.allocate_immutable_block(prev_block=prev_block,
+                                                       token_ids=token_ids,
+                                                       device=device,
+                                                       extra_hash=extra_hash)
+            blocks.append(prev_block)
         return blocks
 
     def record_prefix_hits(self, block_ids: List[int]) -> None:

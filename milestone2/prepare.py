@@ -78,7 +78,7 @@ def clean_messages(raw_messages):
     return messages
 
 
-def prepare(records, tokenizer, count, seed, rate, context, min_len=2):
+def prepare(records, tokenizer, count, seed, rate, context, min_len=2, think_time=5):
     """Pick `count` random conversations and turn each into timed requests.
 
     Each assistant reply becomes one turn:
@@ -164,15 +164,17 @@ def prepare(records, tokenizer, count, seed, rate, context, min_len=2):
         origin = min(turn["arrival_s"] for turn in all_turns)
         for turn in all_turns:
             turn["arrival_s"] -= origin
+    # If all turns don't have timestamp, we use poisson distr to 
+    # assign a starting time (first turn) and thinking times in between (follow up turns)
     else:
         start = 0.0
         for conv in conversations:
             start += rng.expovariate(rate)
-            arrival = start
-            for index, turn in enumerate(conv["turns"]):
-                if index:
-                    arrival += rng.expovariate(rate)
-                turn["arrival_s"] = arrival
+            conv["turns"][0]["arrival_s"] = start
+            for turn in conv["turns"][1:]:
+                # User think time after the previous response finishes.
+                turn["think_s"] = rng.expovariate(1 / think_time)
+                
     multi = sum(len(row["turns"]) > 1 for row in conversations)
     print(f"Selected {count} conversations, {multi} with follow-ups. "
           f"Skipped {context_skips} conversations over the {context}-token limit."
@@ -188,20 +190,26 @@ def main():
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rate", type=float, default=10.0,
-                        help="Rate for exponential start and follow-up gaps (per second)")
+                        help="Conversation arrival rate (per second)")
+    parser.add_argument("--think-time", type=float, default=5.0,
+                        help="Mean user think time in seconds between a response "
+                        "and the next turn")
     parser.add_argument("--context", type=int, default=2048)
     parser.add_argument("--min-pairs", type=int, default=1)
     args = parser.parse_args()
-    if min(args.count, args.context, args.min_pairs) < 1 or args.rate <= 0:
-        parser.error("count, rate, context and min-pairs must be positive")
+    if (min(args.count, args.context, args.min_pairs) < 1 or args.rate <= 0
+            or args.think_time <= 0):
+        parser.error("count, rate, think-time, context and min-pairs must be positive")
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     records = json.loads(args.sharegpt.read_text(encoding="utf-8"))
     conversations = prepare(records, tokenizer, args.count, args.seed,
-                            args.rate, args.context, args.min_pairs)
+                            args.rate, args.context, args.min_pairs,
+                            args.think_time)
     args.output.write_text(json.dumps({
         "model": args.model, "context": args.context, "seed": args.seed,
-        "rate": args.rate, "conversations": conversations,
+        "rate": args.rate, "think_time": args.think_time,
+        "conversations": conversations,
     }), encoding="utf-8")
 
 
