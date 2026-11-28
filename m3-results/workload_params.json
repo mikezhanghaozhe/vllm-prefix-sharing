@@ -1,0 +1,22 @@
+{
+  "agent": {
+    "reuse_prob": 0.6287824207492796,
+    "mean_reuse_s": 3.2767359712801065
+  },
+  "bailian_api": {
+    "reuse_prob": 0.0954495741225599,
+    "mean_reuse_s": 25.32751838610535
+  },
+  "bailian_chat": {
+    "reuse_prob": 0.21353666450356912,
+    "mean_reuse_s": 44.61632263679371
+  },
+  "chat": {
+    "reuse_prob": 0.6634628401245432,
+    "mean_reuse_s": 4.94028516985186
+  },
+  "coding": {
+    "reuse_prob": 0.8740955874859879,
+    "mean_reuse_s": 1.9598317488100248
+  }
+}
