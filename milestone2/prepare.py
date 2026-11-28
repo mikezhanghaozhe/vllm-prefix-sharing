@@ -5,8 +5,8 @@ What it does:
   drops system messages, and rejects conversations that don't alternate.
 - Builds one request per assistant reply. Each prompt contains the whole history.
 - Tokenizes prompts and responses once, offline.
-- Gives every turn a sending time if they don't already have one(Poisson, lambda = rate).
-- Records the settings (model, context, seed, rate) in the output.
+- Gives every turn a sending time if it doesn't already have one (Poisson).
+- Records the settings (model, context, seed, rates) in the output.
 
 Input: ShareGPT_V3_unfiltered_cleaned_split.json. The dataset card
 (huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered)(94,145 records):
@@ -19,18 +19,22 @@ Input: ShareGPT_V3_unfiltered_cleaned_split.json. The dataset card
 
 Output (the trace that run.py replays):
     {"model": "Qwen/Qwen2.5-0.5B-Instruct", "context": 8192, "seed": 42,
-     "rate": 2.0,
+     "start_rate": 2.0, "think_rate": 0.2,
      "conversations": [
-        {"source_index": 394, "source_id": "Fmivq5V_29",
-         "turns": [{"request_id": "m2-394-0",
+        {"source_index": 32917, "source_id": "RwNX5pB_0",
+         "turns": [{"request_id": "m2-32917-0",
                     "prompt_token_ids": [151644, 8948, 198, ...],
-                    "response_token_ids": [95456, 0, ...],
-                    "arrival_s": 0.6},
+                    "response_token_ids": [24973, 458, ...],
+                    "arrival_s": 2.99},
+                   {"request_id": "m2-32917-1",
+                    "prompt_token_ids": [151644, 8948, 198, ...],
+                    "response_token_ids": [39814, 0, ...],
+                    "think_s": 8.23},
                    ...]},
         ...]}
 request_id is "m2-<source_index>-<turn>": source_index is the record's
 position in the input file. run.py sends it as X-Request-Id, and vLLM
-turns it into "cmpl-m2-394-0-0".
+turns it into "cmpl-m2-32917-0-0".
 """
 
 import argparse
@@ -78,17 +82,18 @@ def clean_messages(raw_messages):
     return messages
 
 
-def prepare(records, tokenizer, count, seed, rate, context, min_len=2, think_time=5):
+def prepare(records, tokenizer, count, seed, start_rate, think_rate, context):
     """Pick `count` random conversations and turn each into timed requests.
 
     Each assistant reply becomes one turn:
         prompt   = chat template applied to every message before the reply
         response = the reply's token IDs
 
-    Sending times if not already included (Poisson with rate λ = `rate`):
-        conversation start = previous conversation's start + gap
-        next turn          = this conversation's previous turn + gap
-    run.py also waits for the previous answer before sending a follow-up.
+    A turn that would exceed `context` ends the conversation there.
+
+    Sending times if not already included (both Poisson):
+        first turn ("arrival_s") = previous conversation's start + exponential gap at start_rate
+        follow-up  ("think_s")   = previous answer received + exponential gap at think_rate
 
     Returns the "conversations" list shown in the module docstring.
     """
@@ -98,16 +103,16 @@ def prepare(records, tokenizer, count, seed, rate, context, min_len=2, think_tim
     rng.shuffle(indices)
 
     conversations = [] # Output of prepare
-    context_skips = 0 # Number of conversations skipped as it is too long (larger than context)
+    context_cuts = 0 # Number of conversations cut short at the context limit
     invalid_skips = 0 # Number of conversations skipped as it is invalid.
 
     # Go through all sampled records.
     for index in indices:
         record = records[index]
 
-        # Invalid message or those with length < required length is skipped
+        # Skip invalid conversations and those without a user-assistant pair.
         messages = clean_messages(record.get("conversations", []))
-        if len(messages) < min_len:
+        if len(messages) < 2:
             invalid_skips += 1
             continue
 
@@ -127,7 +132,7 @@ def prepare(records, tokenizer, count, seed, rate, context, min_len=2, think_tim
                 break
 
             if len(prompt) + len(response) > context:
-                context_skips += 1
+                context_cuts += 1
                 break
 
             turns.append({
@@ -138,9 +143,8 @@ def prepare(records, tokenizer, count, seed, rate, context, min_len=2, think_tim
             # Add timestamp if exists
             if "timestamp" in messages[i - 1]:
                 turns[-1]["arrival_s"] = float(messages[i - 1]["timestamp"])
-        # If all messages are valid in the loop. 
-        # It is a uncommon usage of "else" in python syntax.
-        else:
+        # Keep the turns that fit.
+        if turns:
             conversations.append({"source_index": index, "source_id": record.get("id"),
                                   "turns": turns})
 
@@ -169,16 +173,16 @@ def prepare(records, tokenizer, count, seed, rate, context, min_len=2, think_tim
     else:
         start = 0.0
         for conv in conversations:
-            start += rng.expovariate(rate)
+            start += rng.expovariate(start_rate)
             conv["turns"][0]["arrival_s"] = start
             for turn in conv["turns"][1:]:
                 # User think time after the previous response finishes.
-                turn["think_s"] = rng.expovariate(1 / think_time)
+                turn["think_s"] = rng.expovariate(think_rate)
                 
     multi = sum(len(row["turns"]) > 1 for row in conversations)
     print(f"Selected {count} conversations, {multi} with follow-ups. "
-          f"Skipped {context_skips} conversations over the {context}-token limit."
-          f"Skipped {invalid_skips} conversations as they are invalid")
+          f"Cut {context_cuts} conversations at the {context}-token limit. "
+          f"Skipped {invalid_skips} invalid conversations.")
     return conversations
 
 
@@ -189,26 +193,20 @@ def main():
     parser.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--rate", type=float, default=10.0,
-                        help="Conversation arrival rate (per second)")
-    parser.add_argument("--think-time", type=float, default=5.0,
-                        help="Mean user think time in seconds between a response "
-                        "and the next turn")
-    parser.add_argument("--context", type=int, default=2048)
-    parser.add_argument("--min-pairs", type=int, default=1)
+    parser.add_argument("--start-rate", type=float, default=2.0,
+                        help="Poisson rate of new conversations (per second)")
+    parser.add_argument("--think-rate", type=float, default=0.2,
+                        help="Poisson rate of a user's follow-up after an answer (per second)")
+    parser.add_argument("--context", type=int, default=8192)
     args = parser.parse_args()
-    if (min(args.count, args.context, args.min_pairs) < 1 or args.rate <= 0
-            or args.think_time <= 0):
-        parser.error("count, rate, think-time, context and min-pairs must be positive")
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     records = json.loads(args.sharegpt.read_text(encoding="utf-8"))
     conversations = prepare(records, tokenizer, args.count, args.seed,
-                            args.rate, args.context, args.min_pairs,
-                            args.think_time)
+                            args.start_rate, args.think_rate, args.context)
     args.output.write_text(json.dumps({
         "model": args.model, "context": args.context, "seed": args.seed,
-        "rate": args.rate, "think_time": args.think_time,
+        "start_rate": args.start_rate, "think_rate": args.think_rate,
         "conversations": conversations,
     }), encoding="utf-8")
 
