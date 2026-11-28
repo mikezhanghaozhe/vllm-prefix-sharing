@@ -239,6 +239,19 @@ def grace(tau):
                     choose)
 
 
+def fast_aging(k):
+    """API blocks that were never reused age k times faster than other blocks:
+    evict whichever oldest free block has the larger (scaled) idle time. This is
+    a grace period that adapts to cache pressure (k = 1 is LRU; k -> infinity is
+    OneShotAPIFirst)."""
+    def choose(heads, now):
+        if "oneshot" not in heads or "rest" not in heads:
+            return next(iter(heads))
+        return "oneshot" if k * (now - heads["oneshot"]) >= now - heads["rest"] else "rest"
+    return ClassLRU(lambda b: "oneshot" if b["workload"] == "api" and b["hits"] == 0 else "rest",
+                    choose)
+
+
 # Median reuse gap per workload, from Task 1's single-workload engine runs
 # (reuse_by_workload.csv). Known in advance, so this is prior knowledge.
 TYPICAL_GAP_S = {"chat": 4.54, "agent": 3.22, "api": 0.155}
@@ -311,6 +324,8 @@ def make_policy(name, capacity):
         return LeCaR(capacity, experts=("LRU", "LFU", "OneShotAPIFirst"))
     if name.startswith("Grace"):
         return grace(float(name.removeprefix("Grace")))
+    if name.startswith("FastAge"):
+        return fast_aging(float(name.removeprefix("FastAge")))
     if name == "NormalizedIdle":
         return normalized_idle()
     if name == "EqualQuota":
@@ -321,7 +336,7 @@ def make_policy(name, capacity):
 
 
 POLICIES = [*RANKS, "ClassOdds", "ClassOddsTiming", "LeCaR", "Grace0.5", "Grace1",
-            "Grace2", "NormalizedIdle", "SharedFirst", "EqualQuota", "ARC", "LeCaR3"]
+            "Grace2", "NormalizedIdle", "SharedFirst", "EqualQuota", "ARC", "LeCaR3", "FastAge8", "FastAge32", "FastAge128"]
 
 
 def block_hashes(tokens):

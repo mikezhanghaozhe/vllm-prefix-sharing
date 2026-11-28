@@ -107,5 +107,39 @@ chat and agent history idle under 10 s (about one think time): not enough room.
   2 of them (balanced 1365, full 5461). It learns when to follow the hand rule
   and when to fall back to LRU or LFU.
 
+### Round 4: a grace period that adapts to cache pressure (FastAge)
+
+FastAge(k): API blocks that were never reused age k times faster than other
+blocks. Such a block is evicted once k × its idle time exceeds the idle time
+of the oldest other free block, so its grace is long in a roomy cache and short
+in a tight one. k = 1 is LRU, k → ∞ is OneShotAPIFirst. k = 32 is about the
+ratio of chat's to API's typical reuse gap (4.5 s / 0.16 s).
+
+| Mix, blocks | OneShotAPIFirst | Grace0.5 (fixed) | FastAge8 | FastAge32 | FastAge128 | LeCaR3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| balanced, 1365 | 0.382 | 0.380 | 0.377 | 0.382 | 0.382 | **0.399** |
+| balanced, 5461 | 0.558 | 0.564 | **0.574** | 0.567 | 0.561 | **0.574** |
+| full, 1365 | 0.348 | 0.318 | 0.335 | 0.341 | 0.345 | 0.348 |
+| full, 5461 | 0.484 | 0.497 | 0.495 | 0.498 | 0.494 | **0.502** |
+
+The fixed grace period's collapse at small caches is gone (full, 1365: 0.318
+for Grace0.5 and 0.201 for Grace2, vs 0.341 for FastAge32), and most of its
+large-cache gain stays. FastAge32 is never more than 0.007 below
+OneShotAPIFirst and up to 0.014 above it.
+
+## Improvement over the baselines
+
+| Mix, blocks | LRU | Best baseline | FastAge32 | LeCaR3 | Belady |
+| --- | --- | --- | --- | --- | --- |
+| balanced, 1365 | 0.334 | 0.337 (LFU) | 0.382 (+14% vs LRU) | 0.399 (+20%) | 0.537 |
+| balanced, 5461 | 0.549 | 0.549 (LRU) | 0.567 (+3%) | 0.574 (+4%) | 0.638 |
+| full, 1365 | 0.304 | 0.367 (LFU) | 0.341 (+12%) | 0.348 (+14%) | 0.465 |
+| full, 5461 | 0.434 | 0.457 (LFU) | 0.498 (+15%) | 0.502 (+16%) | 0.581 |
+
+Against vLLM's default (LRU), the best policies gain 3–20%. Against the best
+of LRU/FIFO/LFU in each case, LeCaR3 closes 28–37% of the gap to Belady in
+3 of 4 cases. It falls short only where LFU wins (small cache, mostly API
+traffic: 0.348 vs 0.367).
+
 Reproduce: `python milestone3/task2_offline.py m3-results-task1 m3-results-task2`
 (about 40 s).

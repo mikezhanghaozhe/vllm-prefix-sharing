@@ -16,8 +16,9 @@ import offline  # noqa: E402
 
 POLICIES = ["LRU", "FIFO", "LFU", "ProtectReused", "APIFirst", "OneShotAPIFirst",
             "ClassOdds", "ClassOddsTiming", "LeCaR", "Grace0.5", "Grace1", "Grace2",
-            "NormalizedIdle", "SharedFirst", "EqualQuota", "ARC", "LeCaR3", "Belady"]
-PLOT = ["LRU", "LFU", "OneShotAPIFirst", "Grace0.5", "SharedFirst", "LeCaR", "LeCaR3", "Belady"]
+            "NormalizedIdle", "SharedFirst", "EqualQuota", "ARC", "LeCaR3",
+            "FastAge8", "FastAge32", "FastAge128", "Belady"]
+PLOT = ["LRU", "LFU", "OneShotAPIFirst", "FastAge32", "LeCaR", "LeCaR3", "Belady"]
 BLOCKS = [1365, 5461]   # 0.25 GiB and 1 GiB at block size 16
 FINDINGS = Path(__file__).resolve().parent / "findings" / "task2"
 
