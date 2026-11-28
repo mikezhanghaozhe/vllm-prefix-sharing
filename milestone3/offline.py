@@ -1,0 +1,160 @@
+"""Offline prefix-cache simulator for quick policy experiments (seconds per run
+instead of minutes on the engine).
+
+It mimics vLLM's prefix cache at the block level:
+- a request's full prompt blocks are looked up by chained hash; the hit is the
+  longest cached prefix (the metric M2 measures);
+- blocks of running requests can't be evicted; a free cached block is evicted
+  only when a new block needs a slot;
+- when a request finishes, the blocks filled while decoding (prompt +
+  response[:-1]) are cached too, and all its blocks become evictable.
+Timing: first turns at arrival_s; a follow-up think_s after the previous
+answer; each answer takes SERVICE_S (the engine's median answer time).
+
+Eviction rank (lowest is evicted), matching milestone2's evictors:
+  LRU (last access, -depth); FIFO (admission order);
+  LFU (prefix hits, -depth, admission order).
+
+    python milestone3/offline.py TRACE.json [TRACE.json ...] --blocks 1365 5461
+"""
+import argparse
+import heapq
+import json
+from pathlib import Path
+from statistics import mean
+
+BLOCK = 16
+SERVICE_S = 0.06
+
+POLICIES = {
+    "LRU": lambda b: (b["last"], -b["depth"]),
+    "FIFO": lambda b: (b["order"],),
+    "LFU": lambda b: (b["hits"], -b["depth"], b["order"]),
+}
+
+
+def block_hashes(tokens):
+    hashes, parent = [], None
+    for i in range(len(tokens) // BLOCK):
+        parent = hash((parent, tuple(tokens[i * BLOCK:(i + 1) * BLOCK])))
+        hashes.append(parent)
+    return hashes
+
+
+class Cache:
+    def __init__(self, capacity, rank):
+        self.capacity, self.rank = capacity, rank
+        self.blocks = {}       # hash -> block state
+        self.free = []         # heap of (rank, version, hash) for free blocks
+        self.partial = 0       # unfilled blocks held by running requests
+        self.order = self.evictions = self.overflow = 0
+
+    def make_room(self):
+        while len(self.blocks) + self.partial >= self.capacity:
+            while self.free:
+                _, version, h = heapq.heappop(self.free)
+                b = self.blocks.get(h)
+                if b and b["refs"] == 0 and b["version"] == version:
+                    del self.blocks[h]
+                    self.evictions += 1
+                    break
+            else:
+                self.overflow += 1  # everything is in use; the engine would wait
+                return
+
+    def acquire(self, hashes, now, workload, count_hits):
+        hit = 0
+        while hit < len(hashes) and hashes[hit] in self.blocks:
+            hit += 1
+        for i, h in enumerate(hashes):
+            b = self.blocks.get(h)
+            if b is None:
+                self.make_room()
+                b = self.blocks[h] = {"refs": 0, "hits": 0, "order": self.order,
+                                      "depth": i + 1, "version": 0, "workload": workload}
+                self.order += 1
+            elif i < hit and count_hits:
+                b["hits"] += 1
+            b["refs"] += 1
+            b["last"] = now
+        return hit
+
+    def release(self, hashes, now):
+        for h in hashes:
+            b = self.blocks[h]
+            b["refs"] -= 1
+            b["last"] = now
+            if b["refs"] == 0:
+                b["version"] += 1
+                heapq.heappush(self.free, (self.rank(b), b["version"], h))
+
+
+def simulate(conversations, capacity, rank):
+    cache = Cache(capacity, rank)
+    events, rows, seq = [], [], 0
+    for conv in conversations:
+        heapq.heappush(events, (conv["turns"][0]["arrival_s"], seq, "start", conv, 0))
+        seq += 1
+    while events:
+        now, _, kind, conv, i = heapq.heappop(events)
+        turn = conv["turns"][i]
+        prompt = turn["prompt_token_ids"]
+        workload = turn["request_id"].split("-")[0]
+        prompt_hashes = block_hashes(prompt)
+        partial = 1 if len(prompt) % BLOCK else 0
+        if kind == "start":
+            hit = cache.acquire(prompt_hashes, now, workload, True)
+            if partial:
+                cache.make_room()
+                cache.partial += 1
+            rows.append({"request_id": turn["request_id"], "start_s": now,
+                         "workload": workload, "prompt_tokens": len(prompt),
+                         "cached_tokens": hit * BLOCK})
+            heapq.heappush(events, (now + SERVICE_S, seq, "finish", conv, i))
+        else:
+            full = block_hashes(prompt + turn["response_token_ids"][:-1])
+            extra = full[len(prompt_hashes):]
+            cache.acquire(extra, now, workload, False)
+            cache.release(prompt_hashes + extra, now)
+            cache.partial -= partial
+            if i + 1 < len(conv["turns"]):
+                nxt = conv["turns"][i + 1]
+                start = now + nxt["think_s"] if "think_s" in nxt else max(now, nxt["arrival_s"])
+                heapq.heappush(events, (start, seq, "start", conv, i + 1))
+        seq += 1
+    return rows, cache
+
+
+def summarize(rows):
+    return {"requests": len(rows),
+            "mean_hit_fraction": mean(r["cached_tokens"] / r["prompt_tokens"] for r in rows),
+            "token_hit_rate": (sum(r["cached_tokens"] for r in rows)
+                               / sum(r["prompt_tokens"] for r in rows))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("traces", type=Path, nargs="+")
+    parser.add_argument("--blocks", type=int, nargs="+", default=[1365, 5461])
+    parser.add_argument("--policies", nargs="+", default=list(POLICIES))
+    args = parser.parse_args()
+    print("trace,blocks,policy,scope,requests,mean_hit_fraction,token_hit_rate,evictions,overflow")
+    for path in args.traces:
+        conversations = json.loads(path.read_text())["conversations"]
+        name = path.name.removesuffix("-trace.json")
+        for blocks in args.blocks:
+            for policy in args.policies:
+                rows, cache = simulate(conversations, blocks, POLICIES[policy])
+                scopes = {"all": rows}
+                workloads = sorted({r["workload"] for r in rows})
+                if len(workloads) > 1:
+                    scopes.update({w: [r for r in rows if r["workload"] == w] for w in workloads})
+                for scope, part in scopes.items():
+                    s = summarize(part)
+                    print(f"{name},{blocks},{policy},{scope},{s['requests']},"
+                          f"{s['mean_hit_fraction']:.4f},{s['token_hit_rate']:.4f},"
+                          f"{cache.evictions},{cache.overflow}")
+
+
+if __name__ == "__main__":
+    main()
