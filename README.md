@@ -163,7 +163,6 @@ Decisions that limit how far the results carry over to real serving.
 - **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +11%
   with a 1,365-block cache but +1.5% with 16,384 blocks, so the headline
   +5–19% is a tight-cache result.
-- **Offline simulator.** Used to screen policies; it matches the engine within
+- **Offline simulator.** An simulator script is used to initially screen through many possible policies, before they are run on the engine. For policies that passed, the simulator matches the engine within
   0.014, with a fixed answer time.
-- **Belady is a greedy reference,** not a proven optimum (a block only counts
-  if all blocks before it hit).
+- **Belady is a greedy reference, not a proven optimum** It evicts the block needed furthest in the future, which is optimal when every block hit counts on its own. In prefix caching a block only counts if all blocks before it also hit, so a better eviction policy could exist.
