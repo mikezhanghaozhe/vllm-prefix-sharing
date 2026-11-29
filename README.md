@@ -117,9 +117,7 @@ Decisions that limit how far the results carry over to real serving.
   and 120 s of the Bailian trace. Main results use one sample (seed 42). We
   re-tested Task 2 offline on 5 more samples, and M2's baseline on 5 seeds.
 - **Made-up sending times.** ShareGPT and AgentBank have no timestamps. New
-  conversations start at 2/s and the next turn comes 5 s after each answer
-  (Poisson). Agents probably answer much faster. Rankings hold when we change
-  this, but the size of the Task 2 gains depends on it (milestone3).
+  conversations start as a Poisson process at 2/s and each follow-up answer is sent after an exponential think time with a mean of 5 s. In reality, agents likely answer much faster. When we vary both in Milestone 3, the start time barely changes LeCaR3's gain over LRU, while think time does. However, LeCaR3 performs the best across all timings, showing rankings hold when conversation times are adjusted.
 - **Context limit 8,192 tokens.** Longer conversations are cut at a turn
   (none in our samples) and longer API requests are dropped (10 of 3,076).
 - **Cleaning.** System messages and conversations that don't alternate
