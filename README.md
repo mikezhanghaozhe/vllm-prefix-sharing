@@ -155,7 +155,7 @@ Decisions that limit how far the results carry over to real serving.
 - **Main metric is per request.** The mean hit fraction weights every request
   equally, so in the full mix the API (75% of requests) dominates the overall
   number; we also report per workload.
-- **Hits counted once,** when a request is first scheduled; recomputation
+- **Hits are counted once.** Hits are counted once when a request is first scheduled, and recomputation
   after preemption is ignored.
 - **Policies designed on the reported cases.** Mitigated by the stress test
   (5 held-out samples across API shares, arrival rates, think times and cache
@@ -165,4 +165,4 @@ Decisions that limit how far the results carry over to real serving.
   +5–19% is a tight-cache result.
 - **Offline simulator.** An simulator script is used to initially screen through many possible policies, before they are run on the engine. For policies that passed, the simulator matches the engine within
   0.014, with a fixed answer time.
-- **Belady is a greedy reference, not a proven optimum** It evicts the block needed furthest in the future, which is optimal when every block hit counts on its own. In prefix caching a block only counts if all blocks before it also hit, so a better eviction policy could exist.
+- **Belady is a greedy reference, not a proven optimum.** It evicts the block needed furthest in the future, which is optimal when every block hit counts on its own. In prefix caching a block only counts if all blocks before it also hit, so a better eviction policy could exist.
