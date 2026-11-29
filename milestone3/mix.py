@@ -5,7 +5,11 @@ Each conversation keeps its own timing (arrival_s / think_s) and its
 API traffic is ~3x the other two combined, so two mixes are built:
 - mix_full:     every request of every workload;
 - mix_balanced: every 4th API request (same timestamps), so each workload
-                contributes a similar number of requests.
+                contributes a similar number of requests. Thinning keeps the
+                shape of API's traffic over time, but fewer requests share each
+                prefix (API hit fraction with no eviction: 0.535 -> 0.472).
+                The window has no follow-up turns, so there are no conversations
+                to keep together. See milestone3/README.md, "Mixing them".
 
     python milestone3/mix.py runs/m3-task1 runs/m3-task2
 """

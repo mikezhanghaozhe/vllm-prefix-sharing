@@ -75,6 +75,34 @@ All three on one timeline starting at 0; each conversation keeps its own timing.
 | `mix_full` | 355 (9%) | 671 (16%) | 3,066 (75%) | everything; API dominates |
 | `mix_balanced` | 355 (20%) | 671 (37%) | 767 (43%) | every 4th API request, so no workload dominates |
 
+**Why two mixes.** API has 3× as many requests as chat and agent combined.
+In `mix_full` it fills most of the cache and dominates the overall hit
+fraction (each request counts once), so a policy that suits API can win the
+mix for that reason alone. That is what happens with LFU at 1,365 blocks.
+`mix_balanced` gives the three workloads similar request counts, so all
+three matter.
+
+**How `mix_balanced` thins API.**
+- **Method:** it keeps every 4th row (`[::4]`), with timestamps unchanged.
+  This is deterministic and even across the 120 s, and cuts API's rate by 4×
+  without changing the shape of its traffic. Squeezing or stretching the times
+  instead would change the reuse gaps we measure.
+- **Side effect:** thinning also changes API as a workload. Fewer requests
+  share each prefix, so even with an unlimited cache, API's hit fraction drops
+  from 0.535 to 0.472 (offline). At our cache sizes the effect is small,
+  because thinning also lowers the pressure. API alone with LRU goes from
+  0.334 → 0.324 at 1,365 blocks and 0.433 → 0.430 at 5,461 blocks. So
+  API's lower hit fraction inside `mix_balanced` (0.297 at 1,365 blocks)
+  comes mostly from competing with chat and agent, not from thinning.
+- **Thinning by conversation isn't needed:** there are no follow-up turns to
+  keep together (`parent_chat_id` is -1 for every row in the window). All of
+  API's reuse is between separate calls, such as a shared prompt.
+
+**Timing overlap.** chat and agent conversations start at 2/s, so all 100 of
+each start within the first ~50 s (last first turn at 52 s and 48 s), and
+their follow-ups continue after that. API is spread over the full 120 s. The
+workloads therefore overlap most at the start of the mix.
+
 ### Assumptions about the environment
 
 | Assumption | Value |
