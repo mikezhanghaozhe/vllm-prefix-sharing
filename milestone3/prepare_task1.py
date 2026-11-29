@@ -6,8 +6,7 @@ Workloads (request IDs are "<workload>-<source>-<turn>"):
          records use ShareGPT's {"from", "value"} format, so the same cleaning,
          chat template and Poisson timing apply.
 - api:   Qwen-Bailian to-B trace (qwen_traceB_blksz_16.jsonl). It has real
-         timestamps, so they are used as is (spec: "Some traces have the request
-         sending time. If so, the client simulator can directly use it.").
+         timestamps, so they are used as is.
          It stores 16-token block hashes instead of text, so each hash becomes
          16 synthetic token IDs: two tokens encode the hash, 14 are filler.
          Identical hash sequences give identical prompts, so prefix sharing is
@@ -47,12 +46,13 @@ def bailian_tokens(hash_ids, length):
     return tokens[:length]
 
 
-def api_trace(path, context):
+def api_trace(path, context, offset_s=0):
+    """Requests in [offset_s, offset_s + API_WINDOW_S) after the trace starts."""
     rows = [json.loads(line) for line in path.open(encoding="utf-8")]
-    start = min(r["timestamp"] for r in rows)
+    start = min(r["timestamp"] for r in rows) + offset_s
     conversations, too_long = [], 0
     for index, r in enumerate(rows):
-        if r["timestamp"] - start >= API_WINDOW_S or not r["hash_ids"]:
+        if not 0 <= r["timestamp"] - start < API_WINDOW_S or not r["hash_ids"]:
             continue
         output = max(1, r["output_length"])
         if r["input_length"] + output > context:
@@ -64,7 +64,7 @@ def api_trace(path, context):
             "response_token_ids": [FIRST_TOKEN + 31000 + j % 1000 for j in range(output)],
             "arrival_s": r["timestamp"] - start,
         }]})
-    print(f"api: {len(conversations)} requests in the first {API_WINDOW_S} s, "
+    print(f"api: {len(conversations)} requests in [{offset_s}, {offset_s + API_WINDOW_S}) s, "
           f"dropped {too_long} over the {context}-token limit")
     return conversations
 

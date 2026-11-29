@@ -137,3 +137,11 @@ prepare.py → trace → run.py → vLLM + simulator → cache.jsonl → analyze
   (`cache_size_sweep.png`): it only evicts blocks no one needs again.
 - **The two single-turn lines in `block_size.png` overlap exactly** (same values
   at 8 GiB and 0.25 GiB), so only one is visible.
+- **Sending times are an assumption, but the ranking doesn't depend on them.**
+  ShareGPT has no timestamps, so we checked other rates offline
+  (`milestone3/timing.py`). Shorter think times or fewer new conversations mean
+  fewer conversations waiting between turns, so less is evicted. At 682
+  blocks, LRU's hit fraction is 0.410 with our setting, 0.712 with 0.5 s think
+  time and 0.322 with 20 s. LRU is best (or tied) in all 15 combinations we
+  tried. FIFO beats LFU except in two cases at 5,461 blocks (20 s think time,
+  or 8 new conversations/s). With a big cache the values barely move.
