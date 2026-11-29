@@ -9,6 +9,9 @@ There are three major milestones: 1. replace GPU with a **trace-driven simulator
 | --- | --- | --- |
 | 1 | Trace-driven simulator behind vLLM's online API | [milestone1/README.md](milestone1/README.md) |
 | 2 | Prefix sharing on ShareGPT (single- vs multi-turn; cache size, block size, eviction policy) | [milestone2/README.md](milestone2/README.md), results in [m2-results/](m2-results/README.md) |
+| 3 | Eviction policies for chat, agent and API workloads, alone and mixed | [milestone3/README.md](milestone3/README.md), results in [m3-results/](m3-results/README.md) |
+
+Limitations of the whole study: [section 5](#5-limitations).
 
 ## 1. Setup
 
@@ -95,3 +98,72 @@ in mean hit fraction); `analyze.py` also writes them to `summary.csv`.
 | `cache_size_sweep.png` | Mean hit fraction vs cache size, per policy (LRU, FIFO, LFU) |
 | `block_size.png` | Mean hit fraction vs block size (8, 16, 32), with and without eviction |
 | `hit_by_turn.png` | Mean hit fraction by conversation turn |
+
+## 4. Milestone 3: mixed workloads
+
+Inputs (AgentBank and the Bailian trace) and all commands are in
+[milestone3/README.md, section 13](milestone3/README.md#13-run-it). Engine runs
+take about 2¼ h in total (Task 1 ~1 h, Task 2 ~75 min); the offline scripts take a few minutes. Results are
+committed in [`m3-results/`](m3-results/README.md) (small CSVs, force-added
+because `*.csv` is gitignored, and figures); raw runs stay in `runs/`.
+
+## 5. Limitations
+
+Decisions that limit how far the results carry over to real serving.
+
+**Data preparation**
+- **Small samples.** 100 ShareGPT conversations, 100 AgentBank trajectories
+  and 120 s of the Bailian trace. Main results use one sample (seed 42). We
+  re-tested Task 2 offline on 5 more samples, and M2's baseline on 5 seeds.
+- **Made-up sending times.** ShareGPT and AgentBank have no timestamps. New
+  conversations start at 2/s and the next turn comes 5 s after each answer
+  (Poisson). Agents probably answer much faster. Rankings hold when we change
+  this, but the size of the Task 2 gains depends on it (milestone3 §11).
+- **Context limit 8,192 tokens.** Longer conversations are cut at a turn
+  (none in our samples) and longer API requests are dropped (10 of 3,076).
+- **Cleaning.** System messages and conversations that don't alternate
+  user/assistant are dropped; prompts use Qwen2.5's chat template, so the
+  shared system-prompt block comes from that template (other models share
+  more or less).
+- **Agent sample.** 3 of AgentBank's 16 tasks, sampled in proportion to their
+  size (about 49 webshop, 48 alfworld, 3 intercode_bash).
+- **API trace rebuilt from hashes.** Trace B has no text: we turn each block
+  hash into synthetic tokens, so sharing is exact but content is not. Rows of
+  type "api" and "text" are treated as one workload. Answers use synthetic
+  tokens that never match a later prompt. Only trace B and 2 of its 120 minutes
+  are used (other windows only in the offline re-test).
+- **Mixes.** Workloads are overlaid on one timeline starting at 0, in two
+  ratios (75% and 43% API requests); the offline re-test adds 0/25/50/75%.
+
+**Simulator and vLLM**
+- **No compute time.** The simulator answers in about 0.06 s, so there is no
+  realistic batching, queueing or preemption pressure, and a cache hit saves no
+  time. We measure hit fraction, not latency or throughput.
+- **Simulated memory.** Cache size is simulated KV memory ÷ bytes per block
+  for Qwen2.5-0.5B. Caches are small (0.125–1 GiB) on purpose so eviction
+  happens with our small traces.
+- **One vLLM version.** vLLM v0 at commit 94d545a; v1 caches and evicts
+  differently. Block size is fixed at 16 in Milestone 3.
+- **Real-time replay on a CPU.** Results vary by about 0.003 between runs (up
+  to 0.016 for the smallest caches). Runs must go one at a time; parallel runs
+  compete for CPU and shift timing.
+- **Our vLLM changes.** FIFO and LFU need a linear-scan prefix lookup (slower
+  than vLLM's; overhead not measured). LFU counts a block's hits only when a
+  request is first scheduled, and resets when it is evicted.
+- **Workload tag from our client.** The cache learns a request's workload from
+  the request ID prefix we set. A real server would need a reliable signal
+  (tenant, API key, endpoint); mislabelled requests are not studied.
+
+**Analysis**
+- **Main metric is per request.** The mean hit fraction weights every request
+  equally, so in the full mix the API (75% of requests) dominates the overall
+  number; we also report per workload.
+- **Hits counted once,** when a request is first scheduled; recomputation
+  after preemption is ignored.
+- **Policies designed on the reported cases.** Mitigated by the held-out
+  re-test (5 new samples, new cache size and API shares), which is offline
+  only apart from one engine spot check.
+- **Offline simulator.** Used to screen policies; it matches the engine within
+  0.014, with a fixed answer time.
+- **Belady is a greedy reference,** not a proven optimum (a block only counts
+  if all blocks before it hit).
