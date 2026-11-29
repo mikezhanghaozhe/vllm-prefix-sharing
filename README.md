@@ -35,7 +35,8 @@ python -c "import vllm; print(vllm.__version__)"
 **Tests**:
 
 ```bash
-VLLM_FORCE_SIMULATOR=1 python -m pytest -q tests/simulator tests/core/block/test_prefix_caching_block.py
+VLLM_FORCE_SIMULATOR=1 python -m pytest -q tests/simulator tests/core/block/test_prefix_caching_block.py \
+  tests/core/block/test_workload_evictor.py   # last file: Milestone 3 evictors
 ```
 
 **Demo:** start a server on a one-line trace, then send the prompt from a

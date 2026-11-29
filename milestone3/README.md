@@ -315,6 +315,7 @@ We also compared the two halves of OneShotAPIFirst, FastAge with k = 8 and 128, 
 | LeCaR3 randomness | 5 seeds vary by at most 0.009 |
 | Upper bound | every policy's overall hit fraction is below Belady's in every case (offline) |
 | vLLM's own block tests after our changes | 378 passed |
+| `tests/core/block/test_workload_evictor.py` (24 tests): workload tag parsing; ONESHOT order (API never hit first, reused API is LRU, deepest on ties); FASTAGE's 32× rule and fallbacks; LECAR3 follows the chosen expert, penalizes an expert whose eviction comes back, keeps ghost lists about cache size; tags set by the scheduler; eviction and ghost hashes through the real allocator | 24 passed (with `tests/simulator` and the prefix-cache tests: 312 passed) |
 
 **Limitations:**
 - **One sample.** Each workload is one sample (seed 42, the first 120 s of the
