@@ -1,7 +1,7 @@
 """M3 Task 2: compare eviction policies offline on the single and mixed traces.
 
 Raw per-policy results go to runs/m3-task2/offline/<policy>.csv (gitignored).
-The final table and plot go to milestone3/findings/task2/.
+The final table and plot go to m3-results/task2/.
 
     python milestone3/task2_offline.py runs/m3-task1 runs/m3-task2
 """
@@ -20,7 +20,7 @@ POLICIES = ["LRU", "FIFO", "LFU", "ProtectReused", "APIFirst", "OneShotAPIFirst"
             "FastAge8", "FastAge32", "FastAge128", "Belady"]
 PLOT = ["LRU", "LFU", "OneShotAPIFirst", "FastAge32", "LeCaR", "LeCaR3", "Belady"]
 BLOCKS = [1365, 5461]   # 0.25 GiB and 1 GiB at block size 16
-FINDINGS = Path(__file__).resolve().parent / "findings" / "task2"
+FINDINGS = Path(__file__).resolve().parent.parent / "m3-results" / "task2"
 
 
 def main():

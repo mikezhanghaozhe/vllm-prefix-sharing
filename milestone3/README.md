@@ -2,7 +2,7 @@
 
 Builds on [Milestone 1](../milestone1/README.md) (simulator inside vLLM) and
 [Milestone 2](../milestone2/README.md) (chatbot replay, hit metric, FIFO/LFU).
-Full tables: [findings/](findings/README.md). How to run: [section 13](#13-run-it).
+Results: [m3-results/](../m3-results/README.md). How to run: [section 13](#13-run-it).
 
 ## 1. Problem
 
@@ -213,7 +213,7 @@ LeCaR3 uses the tag only through its OneShotAPIFirst expert. Plain **LeCaR**
 (LRU + LFU only, no tags) is our learned baseline: it tells us whether the tag
 adds anything.
 
-We tried 13 other ideas offline first ([findings](findings/README.md)). The lessons that shaped the finalists:
+We tried 13 other ideas offline first ([m3-results](../m3-results/README.md)). The lessons that shaped the finalists:
 
 - Hit count alone (protect blocks that were hit) evicts fresh chat history,
   and the tag alone (evict all API first) loses API's hot prefixes. Together
@@ -295,7 +295,7 @@ We tried 13 other ideas offline first ([findings](findings/README.md)). The less
   cases we report (FastAge's k = 32 was picked from 8/32/128 there), so the
   gains could be partly overfit. LeCaR's learning rate and discount come from
   the paper, not from tuning.
-### Held-out test (`robustness.py`, `findings/robustness/`)
+### Held-out test (`robustness.py`, `m3-results/robustness/`)
 
 To check for overfitting, we froze the finalists (no parameter changes) and
 replayed them offline on data never used in design:
@@ -315,7 +315,7 @@ the best of LRU/FIFO/LFU in brackets):
 | 50% | +21.2 ± 3.5% (5/5) | +18.3 ± 2.5% (5/5) | +9.8 ± 2.7% (5/5) |
 | 75% | +22.1 ± 6.5% (**0/5**, LFU wins) | +21.6 ± 3.7% (3/5) | +17.4 ± 2.6% (5/5) |
 
-![held-out results](findings/robustness/robustness.png)
+![held-out results](../m3-results/robustness/robustness.png)
 
 What it shows:
 - **The gains hold on new data.** LeCaR3 beats LRU in all 45 sample ×
@@ -336,7 +336,7 @@ What it shows:
   0.443 / 0.442. All within 0.003, same ranking; LeCaR3 is +21% over LRU on
   the engine. The other held-out cases are offline only.
 
-### Sensitivity to sending times (`timing.py`, `findings/timing/`)
+### Sensitivity to sending times (`timing.py`, `m3-results/timing/`)
 
 chat and agent have no timestamps, so their sending times are our assumption
 (5 s mean think time for both). For an agent, the "think time" is how long
@@ -390,7 +390,7 @@ Things to note:
 - **Engine runs are real time.** Run them one at a time; parallel runs compete
   for CPU and shift the timing.
 - **Results:** raw runs go to the gitignored `runs/`. Small final tables and
-  plots are committed in `findings/` (the CSVs are force-added because `*.csv`
+  plots are committed in `m3-results/` (the CSVs are force-added because `*.csv`
   is gitignored).
 - **Adding a policy:** add it to `offline.py` (a rank function in `RANKS`, or
   a class in `make_policy`) and to `task2_offline.py`'s list. If it looks

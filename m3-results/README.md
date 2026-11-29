@@ -1,4 +1,4 @@
-# Milestone 3 findings
+# Milestone 3 results
 
 Small, final results only. Raw runs stay in the gitignored `runs/m3-task1/`
 and `runs/m3-task2/` folders.

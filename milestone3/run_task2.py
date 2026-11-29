@@ -2,7 +2,7 @@
 
 Each mixed trace x cache size x policy. LRU and LFU are the baselines;
 ONESHOT, FASTAGE and LECAR3 are WorkloadEvictor policies (vllm/core/evictor.py).
-Then compares with the offline simulator and writes milestone3/findings/task2_engine/.
+Then compares with the offline simulator and writes m3-results/task2_engine/.
 
     python milestone3/run_task2.py runs/m3-task2
 """
@@ -23,7 +23,8 @@ MIXES = ["mix_balanced", "mix_full"]
 CACHE_GIB = {0.25: 1365, 1.0: 5461}
 POLICIES = {"LRU": "LRU", "LFU": "LFU", "ONESHOT": "OneShotAPIFirst",
             "FASTAGE": "FastAge32", "LECAR3": "LeCaR3"}   # engine name -> offline name
-FINDINGS = HERE / "findings" / "task2_engine"
+RESULTS = HERE.parent / "m3-results"
+FINDINGS = RESULTS / "task2_engine"
 
 
 def main():
@@ -46,7 +47,7 @@ def main():
     asyncio.run(run())
 
     offline = {(r["trace"], int(r["blocks"]), r["policy"], r["scope"]): float(r["mean_hit_fraction"])
-               for r in csv.DictReader((HERE / "findings" / "task2" / "results.csv").open())}
+               for r in csv.DictReader((RESULTS / "task2" / "results.csv").open())}
     rows = []
     for mix in MIXES:
         for memory, blocks in CACHE_GIB.items():

@@ -10,7 +10,7 @@ held-out samples:
 - cache sizes 1365 and 5461 (as before) and 2730 (never used in design).
 
 Raw rows go to OUT/robustness.csv; the summary table and plot go to
-milestone3/findings/robustness/.
+m3-results/robustness/.
 
     python milestone3/robustness.py SHAREGPT.json AGENTBANK_DIR TRACE_B.jsonl OUT_DIR
 """
@@ -35,7 +35,7 @@ API_SHARES = [0.0, 0.25, 0.5, 0.75]
 BLOCKS = [1365, 2730, 5461]
 BASELINES = ["LRU", "FIFO", "LFU"]
 POLICIES = [*BASELINES, "LeCaR", "OneShotAPIFirst", "FastAge32", "LeCaR3", "Belady"]
-FINDINGS = HERE / "findings" / "robustness"
+FINDINGS = HERE.parent / "m3-results" / "robustness"
 
 
 def build_mix(chat, agent, api, share, seed):

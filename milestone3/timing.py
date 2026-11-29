@@ -30,7 +30,7 @@ AGENT_THINK_RATES = [0.2, 2.0, 10.0]   # mean think time 5 s, 0.5 s, 0.1 s
 BLOCKS = [1365, 5461]
 BASELINES = ["LRU", "FIFO", "LFU"]
 FINALISTS = ["LRU", "LFU", "OneShotAPIFirst", "FastAge32", "LeCaR", "LeCaR3", "Belady"]
-FINDINGS = HERE / "findings" / "timing"
+FINDINGS = HERE.parent / "m3-results" / "timing"
 
 
 def hit_rates(conversations, blocks, policy):
