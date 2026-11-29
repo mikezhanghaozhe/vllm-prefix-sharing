@@ -12,19 +12,23 @@ within 0.014 on every case we compared.
 | `task1/` | **Engine**, 18 runs | LRU/FIFO/LFU per workload; reuse gaps |
 | `task2/` | **Offline** | All 12 policies on both mixes (three figures) |
 | `task2_engine/` | **Engine**, 20 runs | The 5 policies implemented in vLLM (LRU, LFU, OneShotAPIFirst, FastAge32, LeCaR3), with the offline prediction next to each |
-| `robustness/` | **Offline** (+ one 4-run engine spot check, in milestone3 README §11) | Held-out samples, API shares, cache sizes |
-| `timing/` | **Offline** | Other sending times |
-| `adaptivity/` | **Offline** | LeCaR3 vs LRU/FIFO/LFU over API share, start rate, think time and cache size |
+| `adaptivity/` | **Offline** (+ one 4-run engine spot check, in milestone3 README §3) | Stress test: LeCaR3 vs LRU/FIFO/LFU/LeCaR on held-out samples over API share, start rate, think time and cache size; Milestone 2 timing re-check |
 
 Belady, ProtectReused, APIFirst, FastAge8/128 and LeCaR exist only offline
 (Belady needs to know future requests, so it can't run in vLLM).
 
 ## Task 1: best policy per workload (engine runs)
 
-`task1/summary.csv`, `task1/reuse_by_workload.csv`, `task1/task1_policies.png`.
-Chat and agent prefer LRU; the Bailian API trace prefers LFU. Chat and agent
-reuse their own recent history; API requests share a few hot prefixes, and 96%
-of their blocks are never reused.
+`task1/summary.csv`, `task1/reuse_by_workload.csv`. Chat and agent prefer
+LRU; the Bailian API trace prefers LFU.
+
+![Task 1: hit fraction per workload and policy](task1/task1_policies.png)
+
+Why: chat and agent reuse their own recent history after one think time; API
+requests share a few hot prefixes within a fraction of a second, and 96% of
+their blocks are never reused (5,461 blocks, LRU):
+
+![Reuse profile per workload](task1/reuse_by_workload.png)
 
 ## Task 2: policies on the mixed traces (offline simulator)
 
@@ -52,6 +56,9 @@ Task 1 cases. Ties go to the deepest block.
 | full, 5461 | 0.434 | 0.386 | 0.457 | 0.452 | 0.382 | 0.484 | 0.495 | 0.498 | 0.494 | 0.483 | **0.502** | 0.581 |
 
 **Hand rule: the hit count and the tag only work together.**
+
+![Hand rule and its two halves](task2/policies_handrule.png)
+
 - ProtectReused (hit count alone) evicts a turn's newest chat and agent
   blocks, which have 0 hits but are exactly what the next turn needs (chat
   alone at 1365 blocks: 0.382 vs LRU 0.527).
@@ -60,6 +67,8 @@ Task 1 cases. Ties go to the deepest block.
 - OneShotAPIFirst evicts only API blocks that were never reused, and keeps
   most of both gains.
 
+![FastAge with k = 8, 32, 128](task2/policies_fastage.png)
+
 **Grace period: where k = 32 comes from.** OneShotAPIFirst evicts a new API
 block at once, but some API blocks get their first reuse within a fraction
 of a second. FastAge gives them a grace period that scales with cache
@@ -67,24 +76,16 @@ pressure: a never-hit API block goes first once k × its idle time exceeds the
 idle time of the oldest other free block. k = 1 is LRU; k → ∞ is
 OneShotAPIFirst. k comes from Task 1's reuse gaps: chat's median reuse
 gap ÷ API's is 4.54 s ÷ 0.155 s ≈ 29, rounded to 32. k = 8 and 128 (4× either
-side) are within 0.007 of k = 32 in every case, so the result does not hinge
-on the exact value.
+side) give a hit fraction within 0.007 of k = 32's in every case, so a rough
+estimate of k is enough.
+
+![LeCaR and LeCaR3](task2/policies_learned.png)
 
 **Learned: the tag helps sometimes.** LeCaR (no tag) already matches the hand
 rule; LeCaR3 adds about 0.02 where chat and agent history is under pressure
 (balanced 1365, full 5461) and ties elsewhere. LeCaR3 uses the LeCaR paper's
 settings (learning rate 0.45, discount 0.005^(1/N)); over 5 seeds its
 results vary by at most 0.009.
-
-**Other ideas we tried and dropped** (code in commit `7986a2b`,
-`milestone3/offline.py`): learned reuse odds per class (ClassOdds, with and
-without reuse speed), a fixed grace period (Grace, τ = 0.5/1/2 s), idle time
-in units of each workload's typical gap (NormalizedIdle), protecting blocks
-shared across conversations (SharedFirst), equal cache shares per workload
-(EqualQuota) and ARC. None beat the policies above. The lessons: reuse odds
-need reuse speed too, or fresh history looks unlikely to be reused; a fixed
-grace period collapses in small caches (which is why FastAge scales with
-cache pressure).
 
 ## Improvement over the baselines
 
@@ -115,14 +116,23 @@ within 0.014 of the offline prediction (`results.csv` has both).
 | full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.346 | +14% |
 | full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | **0.508** | +17% |
 
+![Finalists on the engine](task2_engine/policies_engine.png)
+
 Same ranking as offline: LeCaR3 > FastAge32 > OneShotAPIFirst in 3 of 4
 cases; LFU is still best with a small cache and mostly API traffic.
 
 Reproduce: `python milestone3/task2_offline.py runs/m3-task1 runs/m3-task2`
 (about 25 s).
 
-## Robustness and timing (`robustness/`, `timing/`)
+## Stress test (`adaptivity/`)
 
-The held-out re-test (`milestone3/robustness.py`) and the sending-time
-sensitivity check (`milestone3/timing.py`) are described in
-[milestone3/README.md §11](../milestone3/README.md#11-how-we-know-the-findings-are-valid).
+`milestone3/adaptivity.py`: LeCaR3 vs LRU, FIFO, LFU and LeCaR on held-out
+samples across API share, start rate, think time and cache size, plus the
+Milestone 2 timing re-check (`m2_chat_timing.csv`). Each panel is a think
+time (row) and cache size (column); y is LeCaR3's gain over the best of
+LRU/FIFO/LFU.
+
+![Stress test](adaptivity/adaptivity.png)
+
+Described in
+[milestone3/README.md §3](../milestone3/README.md#3-stress-test-does-lecar3-adapt).

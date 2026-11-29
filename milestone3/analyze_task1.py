@@ -19,7 +19,7 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
 
-    summary, reuse = [], []
+    summary, reuse, profiles = [], [], {}
     for config_path in sorted(args.output.glob("*/config.json")):
         path = config_path.parent
         config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -40,6 +40,8 @@ def main():
                 json.loads(p.read_text())["memory_gib"]
                 for p in args.output.glob(f"{workload}_mem*/config.json")):
             values = [g["gap_s"] for g in gaps]
+            profiles[workload] = (values, [b["hits"] for b in per_block],
+                                  [r["hit_fraction"] for r in per_request])
             reused = [b["hits"] for b in per_block if b["hits"] > 0]
             reuse.append({
                 "workload": workload, "memory_gib": config["memory_gib"],
@@ -74,6 +76,28 @@ def main():
                ylabel="Mean fraction of prompt prefill skipped")
         ax.legend()
     fig.savefig(args.output / "task1_policies.png", dpi=180)
+    plt.close(fig)
+
+    # Reuse profile per workload (largest cache, LRU): the spec's "reusing
+    # time interval" and "reusing portion".
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4), layout="constrained")
+    for workload in sorted(profiles):
+        gaps_s, hits, fractions = profiles[workload]
+        reused = sorted(h for h in hits if h > 0)
+        for ax, values, label in (
+                (axes[0], sorted(g for g in gaps_s if g > 0), workload),
+                (axes[1], reused, f"{workload} ({len(reused) / len(hits):.0%} of blocks reused)"),
+                (axes[2], sorted(fractions), workload)):
+            ax.plot(values, [(k + 1) / len(values) for k in range(len(values))], label=label)
+    axes[0].set(title="When blocks are reused", xlabel="Reuse gap (s)", xscale="log")
+    axes[1].set(title="How often a reused block is reused",
+                xlabel="Hits per reused block", xscale="log")
+    axes[2].set(title="How much of each request hits",
+                xlabel="Fraction of prompt prefill skipped")
+    for ax in axes:
+        ax.set(ylabel="CDF", ylim=(0, 1.01))
+        ax.legend(fontsize=8)
+    fig.savefig(args.output / "reuse_by_workload.png", dpi=180)
     plt.close(fig)
 
 

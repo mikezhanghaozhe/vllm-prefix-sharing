@@ -119,7 +119,7 @@ Decisions that limit how far the results carry over to real serving.
 - **Made-up sending times.** ShareGPT and AgentBank have no timestamps. New
   conversations start at 2/s and the next turn comes 5 s after each answer
   (Poisson). Agents probably answer much faster. Rankings hold when we change
-  this, but the size of the Task 2 gains depends on it (milestone3 §11).
+  this, but the size of the Task 2 gains depends on it (milestone3).
 - **Context limit 8,192 tokens.** Longer conversations are cut at a turn
   (none in our samples) and longer API requests are dropped (10 of 3,076).
 - **Cleaning.** System messages and conversations that don't alternate
@@ -161,9 +161,9 @@ Decisions that limit how far the results carry over to real serving.
   number; we also report per workload.
 - **Hits counted once,** when a request is first scheduled; recomputation
   after preemption is ignored.
-- **Policies designed on the reported cases.** Mitigated by the held-out
-  re-test (5 new samples, new cache size and API shares), which is offline
-  only apart from one engine spot check.
+- **Policies designed on the reported cases.** Mitigated by the stress test
+  (5 held-out samples across API shares, arrival rates, think times and cache
+  sizes), which is offline apart from one engine spot check.
 - **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +11%
   with a 1,365-block cache but +1.5% with 16,384 blocks, so the headline
   +5–19% is a tight-cache result.
