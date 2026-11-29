@@ -213,7 +213,7 @@ LeCaR3 uses the tag only through its OneShotAPIFirst expert. Plain **LeCaR**
 (LRU + LFU only, no tags) is our learned baseline: it tells us whether the tag
 adds anything.
 
-We tried 13 other ideas offline first ([m3-results](../m3-results/README.md)). The lessons that shaped the finalists:
+We also compared the two halves of OneShotAPIFirst, FastAge with k = 8 and 128, and plain LeCaR; we tried 11 other ideas and dropped them ([m3-results](../m3-results/README.md)). The lessons that shaped the finalists:
 
 - Hit count alone (protect blocks that were hit) evicts fresh chat history,
   and the tag alone (evict all API first) loses API's hot prefixes. Together
@@ -377,7 +377,7 @@ prepare_task1.py → workload traces → run_task1.py / analyze_task1.py   (Task
 | `prepare_task1.py` | Build the chat, agent and api traces |
 | `run_task1.py`, `analyze_task1.py` | Task 1 engine runs; hit rates and reuse patterns |
 | `mix.py` | The two mixed traces |
-| `offline.py` | Offline cache simulator and every policy we tried |
+| `offline.py` | Offline cache simulator and the 12 policies we compare |
 | `task2_offline.py` | All policies × all traces × both cache sizes |
 | `run_task2.py` | The finalists on the engine, compared with offline |
 | `robustness.py` | The frozen finalists on held-out samples, API shares and cache sizes |

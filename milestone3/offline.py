@@ -37,15 +37,13 @@ RANKS = {
     "LRU": lambda b: (b["last"], -b["depth"]),
     "FIFO": lambda b: (b["order"],),
     "LFU": lambda b: (b["hits"], -b["depth"], b["order"]),
-    # Task 2 candidates: each changes one thing relative to LRU.
+    # Task 2: OneShotAPIFirst and its two halves (hit count alone, tag alone).
     "ProtectReused": lambda b: (b["hits"] > 0, b["last"], -b["depth"]),
     "APIFirst": lambda b: (b["workload"] != "api", b["last"], -b["depth"]),
     "OneShotAPIFirst": lambda b: (b["workload"] != "api" or b["hits"] > 0,
                                   b["last"], -b["depth"]),
     # Upper bound: evict the block whose next use is furthest in the future.
     "Belady": lambda b: (-b["next"], -b["depth"]),
-    # Protect blocks reused by another conversation (e.g. system prompts).
-    "SharedFirst": lambda b: (b["shared"], b["last"], -b["depth"]),
 }
 
 
@@ -79,71 +77,6 @@ def pop_valid(heap, blocks):
         if b and b["refs"] == 0 and b["version"] == entry[-2]:
             return entry[-1]
     return None
-
-
-class ClassOdds:
-    """Probability-based: blocks fall into classes (workload, reused yet?). Each
-    class learns online how likely its freed blocks are to be used again, from
-    blocks reused in the cache and from evicted blocks that come back (ghost
-    list as long as the cache). Evict from the class least likely to be reused,
-    LRU within the class. With timing=True, also learn each class's reuse speed
-    and score the oldest block of each class by expected reuses per second:
-    lam * P(still going to be reused | idle t), P = q / (q + 1 - p),
-    q = p * exp(-lam * t)."""
-
-    def __init__(self, capacity, timing=False):
-        self.capacity, self.timing = capacity, timing
-        self.heaps, self.ghost = {}, {}
-        self.reuse, self.lost, self.gap, self.gaps = {}, {}, {}, {}
-
-    @staticmethod
-    def cls(b):
-        return (b["workload"], b["hits"] > 0)
-
-    def _count_reuse(self, c, gap):
-        self.reuse[c] = self.reuse.get(c, 0) + 1
-        self.gap[c] = self.gap.get(c, 0.0) + gap
-        self.gaps[c] = self.gaps.get(c, 0) + 1
-
-    def freed(self, h, b, now):
-        b["cls"], b["freed_at"] = self.cls(b), now
-        heapq.heappush(self.heaps.setdefault(b["cls"], []),
-                       (b["last"], -b["depth"], b["version"], h))
-
-    def reused(self, h, b, now):
-        self._count_reuse(b["cls"], now - b["freed_at"])
-
-    def returned(self, h, now):
-        c, freed_at = self.ghost.pop(h)
-        self._count_reuse(c, now - freed_at)
-
-    def evicted(self, h, b, now):
-        self.ghost[h] = (b["cls"], b["freed_at"])
-        if len(self.ghost) > self.capacity:       # oldest ghost expires: not reused
-            c, _ = self.ghost.pop(next(iter(self.ghost)))
-            self.lost[c] = self.lost.get(c, 0) + 1
-
-    def score(self, c, idle):
-        p = (self.reuse.get(c, 0) + 1) / (self.reuse.get(c, 0) + self.lost.get(c, 0) + 2)
-        if not self.timing:
-            return p
-        lam = (self.gaps.get(c, 0) + 1) / (self.gap.get(c, 0.0) + 1.0)   # prior: 1 reuse/s
-        q = p * math.exp(-lam * idle)
-        return lam * q / (q + 1 - p)
-
-    def victim(self, blocks, now):
-        best = None
-        for c, heap in self.heaps.items():
-            while heap:                            # drop stale heads
-                b = blocks.get(heap[0][-1])
-                if b and b["refs"] == 0 and b["version"] == heap[0][-2]:
-                    break
-                heapq.heappop(heap)
-            if heap:
-                key = (self.score(c, now - heap[0][0]), heap[0][0])
-                if best is None or key < best[0]:
-                    best = (key, c)
-        return heapq.heappop(self.heaps[best[1]])[-1] if best else None
 
 
 class LeCaR:
@@ -191,18 +124,19 @@ class LeCaR:
         return h
 
 
-class ClassLRU:
-    """Free blocks sit in one LRU heap per class (fixed while a block is free);
-    choose(heads, now) picks which class to evict from, given the last-access
-    time of each class's oldest free block."""
+class FastAge:
+    """API blocks that were never reused age k times faster than other blocks:
+    evict whichever oldest free block has the larger (scaled) idle time. A grace
+    period that adapts to cache pressure (k = 1 is LRU; k -> infinity is
+    OneShotAPIFirst). Each group is an LRU heap; a block's group is fixed while
+    it is free."""
 
-    def __init__(self, cls, choose):
-        self.cls, self.choose, self.heaps = cls, choose, {}
-        self.cache = None                      # set by Cache
+    def __init__(self, k):
+        self.k, self.heaps = k, {"oneshot": [], "rest": []}
 
     def freed(self, h, b, now):
-        heapq.heappush(self.heaps.setdefault(self.cls(b), []),
-                       (b["last"], -b["depth"], b["version"], h))
+        group = "oneshot" if b["workload"] == "api" and b["hits"] == 0 else "rest"
+        heapq.heappush(self.heaps[group], (b["last"], -b["depth"], b["version"], h))
 
     def reused(self, h, b, now):
         pass
@@ -215,128 +149,38 @@ class ClassLRU:
 
     def victim(self, blocks, now):
         heads = {}
-        for c, heap in self.heaps.items():
-            while heap:
+        for group, heap in self.heaps.items():
+            while heap:                            # drop stale heads
                 b = blocks.get(heap[0][-1])
                 if b and b["refs"] == 0 and b["version"] == heap[0][-2]:
                     break
                 heapq.heappop(heap)
             if heap:
-                heads[c] = heap[0][0]
+                heads[group] = heap[0][0]
         if not heads:
             return None
-        return heapq.heappop(self.heaps[self.choose(heads, now)])[-1]
-
-
-def grace(tau):
-    """OneShotAPIFirst, but an API block that was never reused goes first only
-    after it has been idle for more than tau seconds."""
-    def choose(heads, now):
-        if "oneshot" in heads and ("rest" not in heads or now - heads["oneshot"] > tau):
-            return "oneshot"
-        return "rest" if "rest" in heads else "oneshot"
-    return ClassLRU(lambda b: "oneshot" if b["workload"] == "api" and b["hits"] == 0 else "rest",
-                    choose)
-
-
-def fast_aging(k):
-    """API blocks that were never reused age k times faster than other blocks:
-    evict whichever oldest free block has the larger (scaled) idle time. This is
-    a grace period that adapts to cache pressure (k = 1 is LRU; k -> infinity is
-    OneShotAPIFirst)."""
-    def choose(heads, now):
-        if "oneshot" not in heads or "rest" not in heads:
-            return next(iter(heads))
-        return "oneshot" if k * (now - heads["oneshot"]) >= now - heads["rest"] else "rest"
-    return ClassLRU(lambda b: "oneshot" if b["workload"] == "api" and b["hits"] == 0 else "rest",
-                    choose)
-
-
-# Median reuse gap per workload, from Task 1's single-workload engine runs
-# (reuse_by_workload.csv). Known in advance, so this is prior knowledge.
-TYPICAL_GAP_S = {"chat": 4.54, "agent": 3.22, "api": 0.155}
-
-
-def normalized_idle():
-    """Evict the free block that has been idle for the most "typical reuse gaps"
-    of its workload: idle / gap. LRU within a workload."""
-    return ClassLRU(lambda b: b["workload"],
-                    lambda heads, now: max(heads, key=lambda c: (now - heads[c]) / TYPICAL_GAP_S[c]))
-
-
-def equal_quota():
-    """Each workload gets an equal share of the cache. Evict from the workload
-    furthest over its share (LRU within it)."""
-    policy = ClassLRU(lambda b: b["workload"], None)
-    policy.choose = lambda heads, now: max(heads, key=lambda c: policy.cache.occupancy.get(c, 0))
-    return policy
-
-
-class ARC(ClassLRU):
-    """ARC (FAST '03), adapted to blocks: T1 = blocks not reused yet, T2 = reused
-    blocks, each LRU. Target size p for T1 adapts with ghost lists: a miss on a
-    block recently evicted from T1 grows p, one from T2 shrinks it."""
-
-    def __init__(self, capacity):
-        super().__init__(lambda b: "T2" if b["hits"] > 0 else "T1", self._choose)
-        self.capacity, self.p = capacity, 0.0
-        self.ghost = {"T1": {}, "T2": {}}
-
-    def _choose(self, heads, now):
-        if "T1" in heads and ("T2" not in heads or self.cache.unhit > self.p):
-            return "T1"
-        return "T2" if "T2" in heads else "T1"
-
-    def evicted(self, h, b, now):
-        g = self.ghost["T2" if b["hits"] > 0 else "T1"]
-        g[h] = True
-        if len(g) > self.capacity:
-            g.pop(next(iter(g)))
-
-    def returned(self, h, now):
-        b1, b2 = self.ghost["T1"], self.ghost["T2"]
-        if h in b1:
-            del b1[h]
-            self.p = min(self.capacity, self.p + max(1.0, len(b2) / max(1, len(b1))))
-        elif h in b2:
-            del b2[h]
-            self.p = max(0.0, self.p - max(1.0, len(b1) / max(1, len(b2))))
+        if len(heads) == 2:
+            group = "oneshot" if self.k * (now - heads["oneshot"]) >= now - heads["rest"] else "rest"
+        else:
+            group = next(iter(heads))
+        return heapq.heappop(self.heaps[group])[-1]
 
 
 def in_any_ghost(policy, h):
-    if isinstance(policy, ClassOdds):
-        return h in policy.ghost
-    if isinstance(policy, LeCaR):
-        return any(h in g for g in policy.ghosts.values())
-    if isinstance(policy, ARC):
-        return h in policy.ghost["T1"] or h in policy.ghost["T2"]
-    return False
+    return isinstance(policy, LeCaR) and any(h in g for g in policy.ghosts.values())
 
 
 def make_policy(name, capacity):
-    if name == "ClassOdds":
-        return ClassOdds(capacity)
-    if name == "ClassOddsTiming":
-        return ClassOdds(capacity, timing=True)
     if name == "LeCaR":
         return LeCaR(capacity)
     if name == "LeCaR3":
         return LeCaR(capacity, experts=("LRU", "LFU", "OneShotAPIFirst"))
-    if name.startswith("Grace"):
-        return grace(float(name.removeprefix("Grace")))
     if name.startswith("FastAge"):
-        return fast_aging(float(name.removeprefix("FastAge")))
-    if name == "NormalizedIdle":
-        return normalized_idle()
-    if name == "EqualQuota":
-        return equal_quota()
-    if name == "ARC":
-        return ARC(capacity)
+        return FastAge(float(name.removeprefix("FastAge")))
     return Ranked(RANKS[name])
 
 
-POLICIES = [*RANKS, "ClassOdds", "ClassOddsTiming", "LeCaR", "Grace0.5", "Grace1",
-            "Grace2", "NormalizedIdle", "SharedFirst", "EqualQuota", "ARC", "LeCaR3", "FastAge8", "FastAge32", "FastAge128"]
+POLICIES = [*RANKS, "FastAge8", "FastAge32", "FastAge128", "LeCaR", "LeCaR3"]
 
 
 def block_hashes(tokens):
@@ -351,9 +195,6 @@ def block_hashes(tokens):
 class Cache:
     def __init__(self, capacity, policy, future=None):
         self.capacity, self.policy = capacity, policy
-        policy.cache = self
-        self.occupancy = {}    # cached blocks per workload
-        self.unhit = 0         # cached blocks with 0 hits (ARC's T1 size)
         self.future = future   # Belady only: hash -> sorted start times of requests using it
         self.blocks = {}       # hash -> block state
         self.partial = 0       # unfilled blocks held by running requests
@@ -366,12 +207,10 @@ class Cache:
                 self.overflow += 1  # everything is in use; the engine would wait
                 return
             b = self.blocks.pop(h)
-            self.occupancy[b["workload"]] -= 1
-            self.unhit -= b["hits"] == 0
             self.policy.evicted(h, b, now)
             self.evictions += 1
 
-    def acquire(self, hashes, now, workload, count_hits, first_depth=1, conv=None):
+    def acquire(self, hashes, now, workload, count_hits, first_depth=1):
         hit = 0
         while hit < len(hashes) and hashes[hit] in self.blocks:
             hit += 1
@@ -382,19 +221,13 @@ class Cache:
                     self.policy.returned(h, now)
                 self.make_room(now)
                 b = self.blocks[h] = {"refs": 0, "hits": 0, "order": self.order,
-                                      "depth": first_depth + i, "version": 0, "workload": workload,
-                                      "conv": conv, "shared": False}
+                                      "depth": first_depth + i, "version": 0, "workload": workload}
                 self.order += 1
-                self.occupancy[workload] = self.occupancy.get(workload, 0) + 1
-                self.unhit += 1
             else:
                 if b["refs"] == 0:
                     self.policy.reused(h, b, now)
                 if i < hit and count_hits:
-                    self.unhit -= b["hits"] == 0
                     b["hits"] += 1
-                    if b["conv"] != conv:
-                        b["shared"] = True
             b["refs"] += 1
             b["last"] = now
         return hit
@@ -427,8 +260,7 @@ def simulate(conversations, capacity, policy, future=None):
         prompt_hashes = block_hashes(prompt)
         partial = 1 if len(prompt) % BLOCK else 0
         if kind == "start":
-            hit = cache.acquire(prompt_hashes, now, workload, True,
-                                conv=turn["request_id"].rsplit("-", 1)[0])
+            hit = cache.acquire(prompt_hashes, now, workload, True)
             if partial:
                 cache.make_room(now)
                 cache.partial += 1
@@ -440,8 +272,7 @@ def simulate(conversations, capacity, policy, future=None):
         else:
             full = block_hashes(prompt + turn["response_token_ids"])
             extra = full[len(prompt_hashes):]
-            cache.acquire(extra, now, workload, False, len(prompt_hashes) + 1,
-                          conv=turn["request_id"].rsplit("-", 1)[0])
+            cache.acquire(extra, now, workload, False, len(prompt_hashes) + 1)
             cache.release(prompt_hashes + extra, now)
             cache.partial -= partial
             if i + 1 < len(conv["turns"]):

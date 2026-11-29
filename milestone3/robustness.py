@@ -138,7 +138,7 @@ def main():
                             label=policy, color=f"C{POLICIES.index(policy)}",
                             linestyle="--" if policy == "Belady" else "-")
             ax.axhline(0, color="gray", linewidth=0.8)
-            ax.set(title=f"{blocks} blocks", ylabel=label if col == 0 else None)
+            ax.set(title=f"{blocks} blocks (offline)", ylabel=label if col == 0 else None)
             if row == 1:
                 ax.set_xlabel("API share of requests (%)")
     axes[0][-1].legend(fontsize=7)
