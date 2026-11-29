@@ -1,7 +1,7 @@
 """M3 Task 2: confirm the offline finalists on the engine.
 
 Each mixed trace x cache size x policy. LRU and LFU are the baselines;
-ONESHOT, FASTAGE and LECAR3 are WorkloadEvictor policies (vllm/core/evictor.py).
+ONESHOT, FASTAGE, LECAR and LECAR3 are WorkloadEvictor policies (vllm/core/evictor.py).
 Then compares with the offline simulator and writes m3-results/task2_engine/.
 
     python milestone3/run_task2.py runs/m3-task2
@@ -22,7 +22,8 @@ from run import run_case  # noqa: E402
 MIXES = ["mix_balanced", "mix_full"]
 CACHE_GIB = {0.25: 1365, 1.0: 5461}
 POLICIES = {"LRU": "LRU", "LFU": "LFU", "ONESHOT": "OneShotAPIFirst",
-            "FASTAGE": "FastAge32", "LECAR3": "LeCaR3"}   # engine name -> offline name
+            "FASTAGE": "FastAge32", "LECAR": "LeCaR",
+            "LECAR3": "LeCaR3"}   # engine name -> offline name
 RESULTS = HERE.parent / "m3-results"
 FINDINGS = RESULTS / "task2_engine"
 

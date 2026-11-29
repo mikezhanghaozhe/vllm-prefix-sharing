@@ -411,13 +411,20 @@ Inputs go in `data/`: ShareGPT (as in Milestone 2); `data/agentbank/` with
 [qwen-bailian-usagetraces-anon](https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon).
 
 ```bash
+mkdir -p data/agentbank data/bailian
+for t in alfworld webshop intercode_bash; do
+  curl -fL -o data/agentbank/$t.parquet \
+    https://huggingface.co/datasets/Solaris99/AgentBank/resolve/main/$t/train-00000-of-00001.parquet
+done
+curl -fL -o data/bailian/qwen_traceB_blksz_16.jsonl \
+  https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/main/qwen_traceB_blksz_16.jsonl
 python milestone3/prepare_task1.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
   data/agentbank data/bailian/qwen_traceB_blksz_16.jsonl runs/m3-task1
 python milestone3/run_task1.py runs/m3-task1          # 18 engine runs, ~1 h
 python milestone3/analyze_task1.py runs/m3-task1
 python milestone3/mix.py runs/m3-task1 runs/m3-task2
 python milestone3/task2_offline.py runs/m3-task1 runs/m3-task2   # offline, ~25 s
-python milestone3/run_task2.py runs/m3-task2           # 20 engine runs, ~75 min
+python milestone3/run_task2.py runs/m3-task2           # 24 engine runs, ~90 min
 python milestone3/adaptivity.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
   data/agentbank data/bailian/qwen_traceB_blksz_16.jsonl runs/m3-adaptivity   # offline, ~15 min
 ```

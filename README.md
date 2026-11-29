@@ -23,7 +23,7 @@ everything from the repository root.
 uv venv --python 3.12 --seed
 source .venv/bin/activate
 VLLM_USE_PRECOMPILED=1 uv pip install --editable . "transformers==4.47.1"
-uv pip install "pytest==8.3.3" "pytest-asyncio==0.24.0" httpx matplotlib
+uv pip install "pytest==8.3.3" "pytest-asyncio==0.24.0" httpx matplotlib pyarrow
 python -c "import vllm; print(vllm.__version__)"
 ```
 

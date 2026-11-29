@@ -18,6 +18,7 @@ class EvictionPolicy(enum.Enum):
     ONESHOT = enum.auto()   # evict API blocks never reused yet first, then LRU
     FASTAGE = enum.auto()   # never-reused API blocks age 32x faster, then LRU
     LECAR3 = enum.auto()    # LeCaR over LRU, LFU and ONESHOT
+    LECAR = enum.auto()     # plain LeCaR over LRU and LFU (no workload tag)
 
 
 class Evictor(ABC):
@@ -227,7 +228,8 @@ class WorkloadEvictor(Evictor):
     FASTAGE: the same, but such a block goes first only once FAST_AGE x its idle
         time exceeds the idle time of the oldest other free block (a grace
         period that adapts to cache pressure).
-    LECAR3: LeCaR (HotStorage '18) choosing among LRU, LFU and ONESHOT. Each
+    LECAR: LeCaR (HotStorage '18) choosing between LRU and LFU (uses no tag).
+    LECAR3: LeCaR choosing among LRU, LFU and ONESHOT. Each
         expert keeps a ghost list of the hashes it evicted; when such a hash is
         cached again, that expert's weight drops.
     Ties go to the deepest block, as in LRUEvictor. Heaps use lazy deletion.
@@ -243,8 +245,10 @@ class WorkloadEvictor(Evictor):
         self.version = 0
         self.order = 0
         self.heaps: Dict[str, list] = {"oneshot": [], "rest": [], "lru": [], "lfu": []}
-        self.experts = ["LRU", "LFU", "ONESHOT"]
-        self.weights = {e: 1 / 3 for e in self.experts}
+        self.experts = (["LRU", "LFU"] if policy == EvictionPolicy.LECAR
+                        else ["LRU", "LFU", "ONESHOT"])
+        self.weights = {e: 1 / len(self.experts) for e in self.experts}
+        self.learned = policy in (EvictionPolicy.LECAR, EvictionPolicy.LECAR3)
         self.ghosts: Dict[str, Dict[int, int]] = {e: {} for e in self.experts}
         self.evictions = 0
         self.rng = random.Random(0)
@@ -253,7 +257,7 @@ class WorkloadEvictor(Evictor):
         from vllm.core.block.common import cache_owner_workload
         self.meta[block_id] = [cache_owner_workload(), 0, self.order]
         self.order += 1
-        if self.policy == EvictionPolicy.LECAR3:
+        if self.learned:
             capacity = max(1, len(self.meta))   # cached blocks, about the cache size
             for name, ghost in self.ghosts.items():
                 if content_hash in ghost:
@@ -278,7 +282,7 @@ class WorkloadEvictor(Evictor):
         entry = (last_accessed, -num_hashed_tokens, self.version, block_id)
         oneshot = workload == "api" and hits == 0
         heapq.heappush(self.heaps["oneshot" if oneshot else "rest"], entry)
-        if self.policy == EvictionPolicy.LECAR3:
+        if self.learned:
             heapq.heappush(self.heaps["lru"], entry)
             heapq.heappush(self.heaps["lfu"],
                            (hits, -num_hashed_tokens, order, self.version, block_id))
@@ -318,7 +322,7 @@ class WorkloadEvictor(Evictor):
         block_id = entry[-1]
         content_hash = self.candidates.pop(block_id)[0]
         del self.meta[block_id]
-        if self.policy == EvictionPolicy.LECAR3:
+        if self.learned:
             ghost = self.ghosts[name]
             ghost[content_hash] = self.evictions
             if len(ghost) > max(1, len(self.meta)):
@@ -337,6 +341,6 @@ def make_evictor(eviction_policy: EvictionPolicy) -> Evictor:
     if eviction_policy in (EvictionPolicy.FIFO, EvictionPolicy.LFU):
         return RankedEvictor(eviction_policy)
     if eviction_policy in (EvictionPolicy.ONESHOT, EvictionPolicy.FASTAGE,
-                           EvictionPolicy.LECAR3):
+                           EvictionPolicy.LECAR3, EvictionPolicy.LECAR):
         return WorkloadEvictor(eviction_policy)
     raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")

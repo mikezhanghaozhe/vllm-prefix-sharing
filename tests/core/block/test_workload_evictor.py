@@ -1,4 +1,4 @@
-"""Milestone 3: tests for WorkloadEvictor (ONESHOT, FASTAGE, LECAR3) and the
+"""Milestone 3: tests for WorkloadEvictor (ONESHOT, FASTAGE, LECAR3, LECAR) and the
 workload tag (set_cache_owner)."""
 import pytest
 
@@ -37,7 +37,7 @@ def test_set_cache_owner_reads_workload_prefix(request_id, workload):
 
 def test_make_evictor_builds_workload_evictor():
     for policy in (EvictionPolicy.ONESHOT, EvictionPolicy.FASTAGE,
-                   EvictionPolicy.LECAR3):
+                   EvictionPolicy.LECAR3, EvictionPolicy.LECAR):
         evictor = make_evictor(policy)
         assert isinstance(evictor, WorkloadEvictor)
         assert evictor.policy == policy
@@ -45,7 +45,8 @@ def test_make_evictor_builds_workload_evictor():
 
 @pytest.mark.parametrize("policy", [EvictionPolicy.ONESHOT,
                                     EvictionPolicy.FASTAGE,
-                                    EvictionPolicy.LECAR3])
+                                    EvictionPolicy.LECAR3,
+                                    EvictionPolicy.LECAR])
 def test_empty_evictor_raises(policy):
     with pytest.raises(ValueError):
         WorkloadEvictor(policy).evict()
@@ -169,6 +170,35 @@ def test_lecar3_ghost_list_stays_about_cache_size():
         evictor.evict()
         cache(evictor, block_id, "chat", last=float(block_id))
         assert len(evictor.ghosts["LRU"]) <= 4
+
+
+# ---- LECAR (plain LeCaR, no tag) ------------------------------------------
+
+def test_lecar_has_two_experts():
+    assert WorkloadEvictor(EvictionPolicy.LECAR).weights == pytest.approx(
+        {"LRU": 0.5, "LFU": 0.5})
+
+
+@pytest.mark.parametrize("expert", ["LRU", "LFU"])
+def test_lecar_ignores_the_tag(expert):
+    evictor = WorkloadEvictor(EvictionPolicy.LECAR)
+    cache(evictor, 1, "chat", last=1.0)
+    cache(evictor, 2, "api", last=5.0)     # ONESHOT would take this one first
+    force_expert(evictor, expert)
+    assert evictor.evict()[0] == 1         # oldest, and tied on hits -> earliest
+
+
+def test_lecar_penalizes_expert_whose_eviction_comes_back():
+    evictor = WorkloadEvictor(EvictionPolicy.LECAR)
+    cache(evictor, 1, "chat", last=1.0, content_hash=555)
+    cache(evictor, 2, "chat", last=2.0)
+    force_expert(evictor, "LFU")
+    assert evictor.evict() == (1, 555)
+    evictor.weights = {"LRU": 0.5, "LFU": 0.5}
+    set_cache_owner("cmpl-chat-9-0-0")
+    evictor.admit(9, 555)
+    assert evictor.weights["LFU"] < 0.5 < evictor.weights["LRU"]
+    assert sum(evictor.weights.values()) == pytest.approx(1.0)
 
 
 # ---- through the allocator and the scheduler -------------------------------
