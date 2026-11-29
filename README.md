@@ -113,21 +113,19 @@ because `*.csv` is gitignored, and figures); raw runs stay in `runs/`.
 Decisions that limit how far the results carry over to real serving.
 
 **Data preparation**
-- **Small samples.** 100 ShareGPT conversations, 100 AgentBank trajectories
+- **Small samples.** For these experiments, we use 100 ShareGPT conversations, 100 AgentBank trajectories
   and 120 s of the Bailian trace. Main results use one sample (seed 42). We
   re-tested Task 2 offline on 5 more samples, and M2's baseline on 5 seeds.
 - **Made-up sending times.** ShareGPT and AgentBank have no timestamps. New
   conversations start as a Poisson process at 2/s and each follow-up answer is sent after an exponential think time with a mean of 5 s. In reality, agents likely answer much faster. When we vary both in Milestone 3, the start time barely changes LeCaR3's gain over LRU, while think time does. However, LeCaR3 performs the best across all timings, showing rankings hold when conversation times are adjusted.
-- **Context limit 8,192 tokens.** Longer conversations are cut at a turn
-  (none in our samples) and longer API requests are dropped (10 of 3,076).
-- **Cleaning.** System messages and conversations that don't alternate
-  user/assistant are dropped; prompts use Qwen2.5's chat template, so the
+- **Context limit 8,192 tokens.** We limit conversations to a maximum turn, although none are cut off in our samples. Additionally, longer API requests are dropped, which occur in 10 of our 3,076 samples.
+- **Cleaning.** System messages and conversations that don't alternate between
+  user and assistant are dropped; prompts use Qwen2.5's chat template, so the
   shared system-prompt block comes from that template (other models share
   more or less).
 - **Agent sample.** 3 of AgentBank's 16 tasks, sampled in proportion to their
   size (about 49 webshop, 48 alfworld, 3 intercode_bash).
-- **API trace rebuilt from hashes.** Trace B has no text: we turn each block
-  hash into synthetic tokens, so sharing is exact but content is not. Rows of
+- **API trace rebuilt from hashes.** Trace B has no text, only one hash per 16-token block, so each hash becomes 16 synthetic tokens This means requests share exactly the same blocks as in the real trace, but the tokens themselves are not the real text. All rows of
   type "api" and "text" are treated as one workload. Answers use synthetic
   tokens that never match a later prompt. Only trace B and 2 of its 120 minutes
   are used (other windows only in the offline re-test).
@@ -139,10 +137,10 @@ Decisions that limit how far the results carry over to real serving.
   realistic batching, queueing or preemption pressure, and a cache hit saves no
   time. We measure hit fraction, not latency or throughput.
 - **Simulated memory.** Cache size is simulated KV memory ÷ bytes per block
-  for Qwen2.5-0.5B. Caches are small (0.125–1 GiB) on purpose so eviction
+  for Qwen2.5-0.5B. We set our cache sizes to be small (0.125–1 GiB) on purpose so eviction
   happens with our small traces.
-- **One vLLM version.** vLLM v0 at commit 94d545a; v1 caches and evicts
-  differently. Block size is fixed at 16 in Milestone 3.
+- **One vLLM version.** vLLM v0 at commit 94d545a is used for these experiments, but v1 caches and evicts
+  differently.
 - **Real-time replay on a CPU.** Results vary by about 0.003 between runs (up
   to 0.016 for the smallest caches). Runs must go one at a time; parallel runs
   compete for CPU and shift timing.
