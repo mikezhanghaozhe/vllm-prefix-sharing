@@ -87,6 +87,12 @@ three matter.
   This is deterministic and even across the 120 s, and cuts API's rate by 4×
   without changing the shape of its traffic. Squeezing or stretching the times
   instead would change the reuse gaps we measure.
+- **Why not a shorter window:** we could balance the counts by taking only
+  the first 40 s of API (992 requests). But chat and agent requests run from
+  0 to 160 s and 0 to 204 s, and more than half arrive after 40 s, so they
+  would mostly run alone. Thinning the 120 s window keeps API running
+  alongside 90–97% of chat and agent requests, so the workloads actually
+  compete for the cache.
 - **Side effect:** thinning also changes API as a workload. Fewer requests
   share each prefix, so even with an unlimited cache, API's hit fraction drops
   from 0.535 to 0.472 (offline). At our cache sizes the effect is small,
@@ -285,6 +291,10 @@ We also compared the two halves of OneShotAPIFirst, FastAge with k = 8 and 128, 
   2 of 4 cases. Most of the gain comes from learning between LRU and LFU, and
   the tag adds about 0.02 when chat and agent history is under pressure.
 - **Room is left:** Belady is 0.06–0.14 higher.
+- **The size of the gain depends heavily on the conditions.** +5–19% holds
+  for our tight caches. With a roomy cache (16,384 blocks) the average gain
+  over LRU is only +1.5%, and it shrinks further with fast agents or a
+  token-weighted metric.
 
 ## 10. Interesting phenomena
 
@@ -393,6 +403,44 @@ the same samples offline with faster agents (API keeps its real timestamps):
   assumption, but how much Task 2 gains does. Our 5 s agent setting is the
   most favorable case for the tag-based rules; LeCaR3 is the robust choice.
 
+### When does LeCaR3 help? (`adaptivity.py`, `m3-results/adaptivity/`)
+
+LeCaR3 (frozen) vs LRU, FIFO and LFU, offline, on 3 held-out samples, over
+108 environments: API share 0/25/50/75% × chat and agent start rate 1/2/4
+new conversations per second × think time 1/5/20 s × cache 1,365 / 5,461 /
+16,384 blocks. (Scaling all times by one factor barely changes eviction
+order, so start rate and think time are varied separately.)
+
+| Cache | LeCaR3 vs LRU: mean (range) | vs best of LRU/FIFO/LFU: mean (worst) |
+| --- | --- | --- |
+| 1,365 blocks | +11.1% (−0.0 to +20.8%) | +4.9% (−9.1%) |
+| 5,461 blocks | +6.4% (−1.0 to +17.1%) | +4.8% (−1.0%) |
+| 16,384 blocks | +1.5% (−0.3 to +10.0%) | +1.2% (−0.3%) |
+
+![LeCaR3 vs best baseline](../m3-results/adaptivity/adaptivity.png)
+
+- **It adapts; it never collapses.** LeCaR3 is at least as good as LRU in 100
+  of 108 environments, and is never more than 1.0% worse. It is within 1% of
+  the best baseline in 102 of 108.
+- **How much it gains depends on the environment:**
+  - **Cache pressure matters most.** The average gain falls from +11% to
+    +1.5% as the cache grows. When little needs evicting, every policy looks
+    alike.
+  - **More API traffic, more gain over LRU** (+1.8% at 0% API to +10.8% at
+    75%), because there are more single-use API blocks to evict first.
+  - **Longer think times help LeCaR3** (+3.5% at 1 s, about +7.8% at 5–20 s),
+    because history waits longer and is easier for LRU to lose.
+  - **The start rate barely matters** (+6.0 to +6.5% at 1–4/s).
+- **The one weak spot:** a tight cache with 75% API traffic and think times
+  of 5 s or more. There LFU wins by 3.7–9.1%. LeCaR3 learns to lean towards
+  LFU, but not fully.
+- **Why another attempt saw about +2%:** a teammate's policy (WARD, on
+  `origin/m3-new-attempt`) gained +2.0% token-weighted. That was with a
+  262,144-token cache (16,384 blocks), 1 s agent delays and a mix that
+  includes long coding prompts LRU already serves well. With her cache size,
+  agent timing and metric, LeCaR3 gains +0–1.5% on our mixes. So the
+  difference comes mostly from the setup, not the policy.
+
 ## 12. Our code, and things to note
 
 ```
@@ -411,6 +459,7 @@ prepare_task1.py → workload traces → run_task1.py / analyze_task1.py   (Task
 | `run_task2.py` | The finalists on the engine, compared with offline |
 | `robustness.py` | The frozen finalists on held-out samples, API shares and cache sizes |
 | `timing.py` | The same samples with other sending times (M2 chat, M3 agent) |
+| `adaptivity.py` | LeCaR3 vs baselines over API share × start rate × think time × cache size |
 
 Things to note:
 - **The tag depends on request IDs.** IDs must start with `chat-`, `agent-` or
@@ -447,4 +496,6 @@ python milestone3/robustness.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
   data/agentbank data/bailian/qwen_traceB_blksz_16.jsonl runs/m3-robustness   # offline, a few minutes
 python milestone3/timing.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
   data/agentbank runs/m3-task1                         # offline, a few minutes
+python milestone3/adaptivity.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
+  data/agentbank data/bailian/qwen_traceB_blksz_16.jsonl runs/m3-adaptivity   # offline, ~15 min
 ```

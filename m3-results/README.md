@@ -14,6 +14,7 @@ within 0.014 on every case we compared.
 | `task2_engine/` | **Engine**, 20 runs | The 5 policies implemented in vLLM (LRU, LFU, OneShotAPIFirst, FastAge32, LeCaR3), with the offline prediction next to each |
 | `robustness/` | **Offline** (+ one 4-run engine spot check, in milestone3 README §11) | Held-out samples, API shares, cache sizes |
 | `timing/` | **Offline** | Other sending times |
+| `adaptivity/` | **Offline** | LeCaR3 vs LRU/FIFO/LFU over API share, start rate, think time and cache size |
 
 Belady, ProtectReused, APIFirst, FastAge8/128 and LeCaR exist only offline
 (Belady needs to know future requests, so it can't run in vLLM).

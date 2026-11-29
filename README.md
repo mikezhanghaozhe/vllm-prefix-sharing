@@ -164,6 +164,9 @@ Decisions that limit how far the results carry over to real serving.
 - **Policies designed on the reported cases.** Mitigated by the held-out
   re-test (5 new samples, new cache size and API shares), which is offline
   only apart from one engine spot check.
+- **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +11%
+  with a 1,365-block cache but +1.5% with 16,384 blocks, so the headline
+  +5–19% is a tight-cache result.
 - **Offline simulator.** Used to screen policies; it matches the engine within
   0.014, with a fixed answer time.
 - **Belady is a greedy reference,** not a proven optimum (a block only counts
