@@ -210,6 +210,20 @@ Checks along the way:
 We pick **LeCaR3**: best or within 0.001 of the best in 3 of 4 cases. The
 exception is a tight cache with mostly API traffic, where plain LFU wins.
 
+**Note: LeCaR3's decisions swing a lot.** High learning rate introduces quick change in the leading policy and dominating weights.
+- **Shares:** OneShotAPIFirst makes 40–48% of evictions, LFU 25–46%, and
+  LRU 14–29%.
+- **Winner-take-all:** at almost any moment one expert holds 0.95–1.0 of
+  the weight, and the leader flips several times per run, mostly between
+  OneShotAPIFirst and LFU.
+- **Why:** LeCaR's learning rate (0.45, from its paper) is large. Each time
+  a block an expert evicted is requested again, that expert's weight drops
+  sharply, so control moves quickly to whichever rule is making fewer
+  mistakes at the moment.
+
+The final hit fraction is still stable: over 5 random seeds it varies by at
+most 0.009. A smaller learning rate might switch less, but we didn't tune it.
+
 ### 2.3 On the real server
 
 The finalists run as a vLLM evictor (yellow boxes are new in Milestone 3):
