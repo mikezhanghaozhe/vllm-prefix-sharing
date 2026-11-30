@@ -1,5 +1,8 @@
 import enum
 import heapq
+import math
+import random
+import time
 from abc import ABC, abstractmethod
 from typing import Dict, List, Tuple
 
@@ -11,6 +14,11 @@ class EvictionPolicy(enum.Enum):
     LRU = enum.auto()
     FIFO = enum.auto()
     LFU = enum.auto()
+    # Milestone 3, Task 2 (workload-aware; workload comes from the request ID)
+    ONESHOT = enum.auto()   # evict API blocks never reused yet first, then LRU
+    FASTAGE = enum.auto()   # never-reused API blocks age 32x faster, then LRU
+    LECAR3 = enum.auto()    # LeCaR over LRU, LFU and ONESHOT
+    LECAR = enum.auto()     # plain LeCaR over LRU and LFU (no workload tag)
 
 
 class Evictor(ABC):
@@ -19,8 +27,9 @@ class Evictor(ABC):
     """
 
 
-    def admit(self, block_id: int) -> None:
-        """Observe admission of a new full block."""
+    def admit(self, block_id: int, content_hash: int) -> None:
+        """Observe admission of a new full block (the hash is for LeCaR3's
+        ghost lists)."""
 
     def hit(self, block_id: int) -> None:
         """Observe reuse of a block by a new request."""
@@ -167,7 +176,7 @@ class RankedEvictor(Evictor):
         self.depth: Dict[int, int] = {}
         self.next_order = 0
 
-    def admit(self, block_id: int) -> None:
+    def admit(self, block_id: int, content_hash: int) -> None:
         self.ranks[block_id] = (0, self.next_order)
         self.next_order += 1
 
@@ -211,9 +220,127 @@ class RankedEvictor(Evictor):
         return len(self.candidates)
 
 
+class WorkloadEvictor(Evictor):
+    """Milestone 3 policies. Each cached block remembers its workload (from the
+    request that created it) and how many new requests reused it.
+
+    ONESHOT: free API blocks never reused yet go first, then LRU.
+    FASTAGE: the same, but such a block goes first only once FAST_AGE x its idle
+        time exceeds the idle time of the oldest other free block (a grace
+        period that adapts to cache pressure).
+    LECAR: LeCaR (HotStorage '18) choosing between LRU and LFU (uses no tag).
+    LECAR3: LeCaR choosing among LRU, LFU and ONESHOT. Each
+        expert keeps a ghost list of the hashes it evicted; when such a hash is
+        cached again, that expert's weight drops.
+    Ties go to the deepest block, as in LRUEvictor. Heaps use lazy deletion.
+    """
+
+    FAST_AGE = 32.0
+    LEARNING_RATE = 0.45
+
+    def __init__(self, policy: EvictionPolicy):
+        self.policy = policy
+        self.candidates: Dict[int, Tuple[int, float, int, int]] = {}  # id -> (hash, last, depth, version)
+        self.meta: Dict[int, List] = {}   # id -> [workload, hits, admission order]
+        self.version = 0
+        self.order = 0
+        self.heaps: Dict[str, list] = {"oneshot": [], "rest": [], "lru": [], "lfu": []}
+        self.experts = (["LRU", "LFU"] if policy == EvictionPolicy.LECAR
+                        else ["LRU", "LFU", "ONESHOT"])
+        self.weights = {e: 1 / len(self.experts) for e in self.experts}
+        self.learned = policy in (EvictionPolicy.LECAR, EvictionPolicy.LECAR3)
+        self.ghosts: Dict[str, Dict[int, int]] = {e: {} for e in self.experts}
+        self.evictions = 0
+        self.rng = random.Random(0)
+
+    def admit(self, block_id: int, content_hash: int) -> None:
+        from vllm.core.block.common import cache_owner_workload
+        self.meta[block_id] = [cache_owner_workload(), 0, self.order]
+        self.order += 1
+        if self.learned:
+            capacity = max(1, len(self.meta))   # cached blocks, about the cache size
+            for name, ghost in self.ghosts.items():
+                if content_hash in ghost:
+                    age = self.evictions - ghost.pop(content_hash)
+                    discount = 0.005 ** (1 / capacity)
+                    self.weights[name] *= math.exp(-self.LEARNING_RATE * discount ** age)
+            total = sum(self.weights.values())
+            self.weights = {k: v / total for k, v in self.weights.items()}
+
+    def hit(self, block_id: int) -> None:
+        self.meta[block_id][1] += 1
+
+    def __contains__(self, block_id: int) -> bool:
+        return block_id in self.candidates
+
+    def add(self, block_id: int, content_hash: int, num_hashed_tokens: int,
+            last_accessed: float):
+        self.version += 1
+        self.candidates[block_id] = (content_hash, last_accessed,
+                                     num_hashed_tokens, self.version)
+        workload, hits, order = self.meta[block_id]
+        entry = (last_accessed, -num_hashed_tokens, self.version, block_id)
+        oneshot = workload == "api" and hits == 0
+        heapq.heappush(self.heaps["oneshot" if oneshot else "rest"], entry)
+        if self.learned:
+            heapq.heappush(self.heaps["lru"], entry)
+            heapq.heappush(self.heaps["lfu"],
+                           (hits, -num_hashed_tokens, order, self.version, block_id))
+
+    def remove(self, block_id: int):
+        self.candidates.pop(block_id)
+
+    def _head(self, name):
+        heap = self.heaps[name]
+        while heap:
+            block_id, version = heap[0][-1], heap[0][-2]
+            if block_id in self.candidates and self.candidates[block_id][3] == version:
+                return heap[0]
+            heapq.heappop(heap)
+        return None
+
+    def _oneshot_pick(self, fast_age):
+        oneshot, rest = self._head("oneshot"), self._head("rest")
+        if oneshot is None or rest is None:
+            return oneshot or rest
+        if fast_age is None:
+            return oneshot
+        now = time.time()
+        return oneshot if fast_age * (now - oneshot[0]) >= now - rest[0] else rest
+
+    def evict(self) -> Tuple[int, int]:
+        if not self.candidates:
+            raise ValueError("No usable cache memory left")
+        if self.policy == EvictionPolicy.ONESHOT:
+            entry = self._oneshot_pick(None)
+        elif self.policy == EvictionPolicy.FASTAGE:
+            entry = self._oneshot_pick(self.FAST_AGE)
+        else:
+            name = self.rng.choices(self.experts, [self.weights[e] for e in self.experts])[0]
+            entry = (self._head("lru") if name == "LRU" else
+                     self._head("lfu") if name == "LFU" else self._oneshot_pick(None))
+        block_id = entry[-1]
+        content_hash = self.candidates.pop(block_id)[0]
+        del self.meta[block_id]
+        if self.learned:
+            ghost = self.ghosts[name]
+            ghost[content_hash] = self.evictions
+            if len(ghost) > max(1, len(self.meta)):
+                ghost.pop(next(iter(ghost)))
+        self.evictions += 1
+        return block_id, content_hash
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.candidates)
+
+
 def make_evictor(eviction_policy: EvictionPolicy) -> Evictor:
     if eviction_policy == EvictionPolicy.LRU:
         return LRUEvictor()
     if eviction_policy in (EvictionPolicy.FIFO, EvictionPolicy.LFU):
         return RankedEvictor(eviction_policy)
+    if eviction_policy in (EvictionPolicy.ONESHOT, EvictionPolicy.FASTAGE,
+                           EvictionPolicy.LECAR3, EvictionPolicy.LECAR):
+        return WorkloadEvictor(eviction_policy)
     raise ValueError(f"Unknown cache eviction policy: {eviction_policy}")

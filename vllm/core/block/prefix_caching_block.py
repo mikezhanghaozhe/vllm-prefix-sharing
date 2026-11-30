@@ -470,7 +470,7 @@ class PrefixCachingBlockAllocator(BlockAllocator):
             # because other sequences in the same batch cannot reuse
             # this block.
             self._cached_blocks[block.content_hash] = block.block_id
-            self.evictor.admit(block.block_id)
+            self.evictor.admit(block.block_id, block.content_hash)
             record_cache_event("admit", block_id=block.block_id,
                                block_hash=block.content_hash)
             # Mark this block as touched so that it can be marked as
