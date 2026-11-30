@@ -48,7 +48,7 @@ Task 1 cases. Ties go to the deepest block.
 | Grace period (`policies_fastage.png`) | FastAge8 / 32 / 128 | never-hit API blocks age k× faster than other blocks |
 | Learned (`policies_learned.png`) | LeCaR | LRU's or LFU's pick, chosen by learned weights (no tag) |
 | | LeCaR3 | the same over LRU, LFU and OneShotAPIFirst |
-| Upper bound | Belady | the block used furthest in the future |
+| Reference | Belady (greedy) | the block used furthest in the future |
 
 | Mix, blocks | LRU | FIFO | LFU | ProtectReused | APIFirst | OneShotAPIFirst | FastAge8 | FastAge32 | FastAge128 | LeCaR | LeCaR3 | Belady |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -93,13 +93,14 @@ results vary by at most 0.009.
 
 | Mix, blocks | LRU | Best baseline | FastAge32 | LeCaR3 | Belady |
 | --- | --- | --- | --- | --- | --- |
-| balanced, 1365 | 0.334 | 0.337 (LFU) | 0.382 (+14% vs LRU) | 0.399 (+20%) | 0.537 |
-| balanced, 5461 | 0.549 | 0.549 (LRU) | 0.567 (+3%) | 0.574 (+4%) | 0.638 |
-| full, 1365 | 0.304 | 0.367 (LFU) | 0.341 (+12%) | 0.348 (+14%) | 0.465 |
-| full, 5461 | 0.434 | 0.457 (LFU) | 0.498 (+15%) | 0.502 (+16%) | 0.581 |
+| balanced, 1365 | 0.334 | 0.337 (LFU) | 0.382 (+4.8 points vs LRU) | 0.399 (+6.5) | 0.537 |
+| balanced, 5461 | 0.549 | 0.549 (LRU) | 0.567 (+1.8) | 0.574 (+2.5) | 0.638 |
+| full, 1365 | 0.304 | 0.367 (LFU) | 0.341 (+3.6) | 0.348 (+4.4) | 0.465 |
+| full, 5461 | 0.434 | 0.457 (LFU) | 0.498 (+6.4) | 0.502 (+6.8) | 0.581 |
 
-Against vLLM's default (LRU), the best policies gain 3–20%. Against the best
-of LRU/FIFO/LFU in each case, LeCaR3 closes 28–37% of the gap to Belady in
+Against vLLM's default (LRU), LeCaR3 gains +2.5 to +6.8 points (FastAge32
++1.8 to +6.4). Against the best of LRU/FIFO/LFU in each case, LeCaR3 closes
+28–37% of the gap to the Belady reference in
 3 of 4 cases. It falls short only where LFU wins (small cache, mostly API
 traffic: 0.348 vs 0.367).
 
@@ -111,12 +112,12 @@ The finalists as vLLM evictors (`WorkloadEvictor` in `vllm/core/evictor.py`;
 cached it. Mean fraction of prompt prefill skipped; every overall value is
 within 0.014 of the offline prediction (`results.csv` has both).
 
-| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR | LeCaR3 | LeCaR3 vs LRU |
+| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR | LeCaR3 | LeCaR3 vs LRU (points) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | 0.377 | **0.394** | +19% |
-| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | 0.576 | **0.579** | +5% |
-| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.342 | 0.346 | +14% |
-| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | 0.482 | **0.508** | +17% |
+| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | 0.377 | **0.394** | +6.3 |
+| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | 0.576 | **0.579** | +2.8 |
+| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.342 | 0.346 | +4.2 |
+| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | 0.481 | **0.508** | +7.5 |
 
 ![Finalists on the engine](task2_engine/policies_engine.png)
 
@@ -131,8 +132,8 @@ Reproduce: `python milestone3/task2_offline.py runs/m3-task1 runs/m3-task2`
 `milestone3/adaptivity.py`: LeCaR3 vs LRU, FIFO, LFU and LeCaR on held-out
 samples across API share, start rate, think time and cache size, plus the
 Milestone 2 timing re-check (`m2_chat_timing.csv`). Each panel is a think
-time (row) and cache size (column); y is LeCaR3's gain over the best of
-LRU/FIFO/LFU.
+time (row) and cache size (column); y is LeCaR3 minus the best of
+LRU/FIFO/LFU, in points.
 
 ![Stress test](adaptivity/adaptivity.png)
 
@@ -143,11 +144,11 @@ Described in
 
 `milestone3/run_adaptivity.py`: 12 of the stress-test environments on the
 engine (one held-out sample), with the offline prediction next to each. y is
-LeCaR3's gain over the best of LRU/FIFO/LFU.
+LeCaR3 minus the best of LRU/FIFO/LFU, in points.
 
 ![Stress test on the engine](adaptivity_engine/adaptivity_engine.png)
 
 LeCaR3 beats LRU in all 12 environments and the best baseline in 11; the
 exception is the weak spot found offline (75% API, 1,365 blocks), where LFU
-wins by 13.2%. Described in
+is ahead by 4.3 points. Described in
 [milestone3/README.md §3.5](../milestone3/README.md#35-on-the-engine).

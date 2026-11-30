@@ -41,6 +41,14 @@ is first scheduled.
 
 On a mix we report the hit fraction overall and per workload.
 
+- **Gains are in percentage points:** 100 × the difference in mean hit
+  fraction (0.508 vs 0.433 = +7.5 points), computed from the CSVs before
+  rounding (`points.py`).
+- **Best baseline** means the best of LRU, FIFO and LFU in that environment.
+- **Where numbers come from:** headline numbers use one sample (seed 42).
+  They were re-tested offline on 5 held-out samples (seeds 1–5) and on the
+  engine on seed 1 (section 3).
+
 ## 0. Setup
 
 ### 0.1 Three workloads and how we prepare them (`prepare_task1.py`)
@@ -60,19 +68,22 @@ On a mix we report the hit fraction overall and per workload.
   agent trajectories follow the task sizes (about 49 webshop, 48 alfworld,
   3 intercode_bash).
 - **api:** Bailian has no text, only one hash per 16-token block, so each hash
-  becomes 16 synthetic token IDs we generated. We made sure that same hashes give the same prompt, so the
-  trace's sharing is kept exactly. It uses the trace's real timestamps The window has no follow-up turns, so every row is one
-  call. The six steps (window, labels, dropped rows, tokens, responses,
-  timing) are listed in `prepare_task1.py`.
+  becomes 16 synthetic token IDs: 2 encode the hash (`h // 30000`,
+  `h % 30000`, offset by 1000) and 14 are the same filler. The prompt is then
+  cut to the row's `input_length`. Same hash gives the same tokens, so the
+  trace's sharing is kept exactly. It uses the trace's real timestamps. The
+  window has no follow-up turns, so every row is one call. The same rebuilt
+  trace feeds the offline and engine runs. The six steps (window, labels,
+  dropped rows, tokens, responses, timing) are listed in `prepare_task1.py`.
 
 ### 0.2 Mixing them (`mix.py`)
 
 All three on one timeline from 0; each conversation keeps its own timing.
 
-| Mix | chat | agent | api | Role |
-| --- | --- | --- | --- | --- |
-| `mix_full` | 355 (9%) | 671 (16%) | 3,066 (75%) | API at its real rate (similar time span) |
-| `mix_balanced` | 355 (20%) | 671 (37%) | 767 (43%) | a re-balanced workflow|
+| Mix | Requests | chat | agent | api | Role |
+| --- | --- | --- | --- | --- | --- |
+| `mix_full` | 4,092 | 355 (9%) | 671 (16%) | 3,066 (75%) | API at its real rate (similar time span) |
+| `mix_balanced` | 1,793 | 355 (20%) | 671 (37%) | 767 (43%) | a re-balanced workflow|
 
 - **Why two mixes.** API has 3× as many requests as the other two combined in a similar time span,
   only because we sample chat and agent by conversation (100 each) and API by
@@ -103,7 +114,7 @@ All three on one timeline from 0; each conversation keeps its own timing.
 | --- | --- | --- |
 | What it is | real vLLM, GPU replaced by a trace lookup (Milestone 1) | a block-level Python copy of vLLM's prefix cache (same hash, same eviction rules) |
 | Speed | 2–5 min per run (real time) | about 1 s per run |
-| Upper bound (Belady) | no: needs future requests | yes |
+| Greedy reference (Belady) | no: needs future requests | yes |
 | Used for | every headline number; confirming finalists | designing policies; sweeping environments |
 
 The offline simulator walks through requests in time order: it hashes each
@@ -111,18 +122,19 @@ prompt like vLLM, counts the leading cached blocks as hits, adds the missing
 blocks (evicting with the policy when full), and frees a request's blocks when
 it finishes. We have tested it against vLLM and the errors are very minor and acceptable for quick experiments: within 0.014 on the Task 2 engine runs, and a median gap of 0.002 over 60 stress-test engine runs (largest 0.032, for LFU), with no ranking changed.
 
-### 0.5 Baselines and upper bound
+### 0.5 Baselines and a greedy reference
 
 | Policy | Evicts | Role |
 | --- | --- | --- |
 | **LRU** | the free block used least recently (vLLM's default) | baseline |
 | **FIFO** | the free block cached earliest | baseline |
 | **LFU** | the free block with the fewest hits | baseline |
-| **Belady** | the free block whose next use is furthest in the future | upper bound, offline only |
+| **Belady** | the free block whose next use is furthest in the future | greedy reference, offline only |
 
-Ties go to the deepest block, as in vLLM's LRU. Belady is a greedy optimal strategy:
-optimal for single-block hits, but here a block counts only if every block
-before it hits, so it is unrealistic in practice.
+Ties go to the deepest block, as in vLLM's LRU. Belady evicts the block needed
+furthest ahead. That is optimal when blocks are independent, but not proven
+optimal here (a block counts only if every block before it hits), so a better
+policy could exist.
 
 ## 1. Task 1: how the workloads differ
 
@@ -162,7 +174,7 @@ before it hits, so it is unrealistic in practice.
 predicts reuse (LRU). API shares a few hot prefixes (probably system prompt) and uses everything
 else once, so frequency predicts reuse (LFU). The same rule has opposite
 effects: LFU is the best policy for API and the worst for agent (0.479 vs
-0.705), because a turn's newest blocks have 0 hits yet are exactly what the
+0.705 at 1,365 blocks), because a turn's newest blocks have 0 hits yet are exactly what the
 next turn needs.
 
 ## 2. Task 2: a policy for the mix
@@ -178,13 +190,13 @@ API's hot prefixes but throws away fresh history.
 ### 2.2 Our policies (tested offline)
 
 Each policy fixes the previous policy's weakness. All results are in
-[m3-results/](../m3-results/README.md) (`task2/`); Belady is the ceiling.
+[m3-results/](../m3-results/README.md) (`task2/`); Belady is a greedy reference.
 
 | Step | Policy | Rule | What it fixes | What it lacks |
 | --- | --- | --- | --- | --- |
-| 1 | **OneShotAPIFirst** | evict API blocks with 0 hits first (least recently used first), then LRU for the rest (API + chat + agent) | API floods the cache with blocks that are never reused | no grace: an API prompt that would be reused in 0.2 s is evicted at once |
-| 2 | **FastAge (k = 32)** | never-hit API blocks age k× faster: evicted once k × idle time exceeds the oldest other block's idle time | gives a grace period that scales with cache pressure: long when the cache is roomy (the oldest block is old), short when it is tight | k must encode how fast API is reused relative to chat (we set it from Task 1: 4.5 s ÷ 0.16 s ≈ 29 → 32) |
-| 3 | **LeCaR** | at each eviction, follow LRU or LFU, picked at random by learned weights; an expert whose evicted block is needed again loses weight | adapts online, no tuning, no tag | its experts know nothing about one-shot API blocks |
+| 1 | **OneShotAPIFirst** | evict API blocks with 0 hits first (least recently used first), then LRU for the rest (API + chat + agent) | API floods the cache with blocks that are never reused (96% of API blocks are used once) | rigid: an API prompt that another caller would reuse 0.2 s later is evicted at once, so API falls below LRU (0.417 → 0.404, full mix, 5,461 blocks) |
+| 2 | **FastAge (k = 32)** | never-hit API blocks age k× faster: evicted once k × idle time exceeds the oldest other block's idle time | gives a grace period that scales with cache pressure: long when the cache is roomy (the oldest block is old), short when it is tight | k must encode how fast API is reused relative to chat (we set it from Task 1: 4.54 s ÷ 0.155 s ≈ 29 → 32), so each deployment needs an estimate of its mix |
+| 3 | **LeCaR** | at each eviction, follow LRU or LFU, picked at random by learned weights; an expert whose evicted block is needed again loses weight | learns the balance online instead of setting k; no tag | its experts know nothing about one-shot API blocks |
 | 4 | **LeCaR3** | LeCaR with a third expert, OneShotAPIFirst | combines the learning with the hand rule; can lean towards LFU when API dominates | uses the tag (through its third expert) |
 
 Checks along the way:
@@ -194,7 +206,9 @@ Checks along the way:
   first, so it throws out API's hot prefixes. Only together do they work.
 - **Step 2 doesn't depend on the exact k.** We also ran FastAge with k = 8
   and k = 128 (4× smaller and larger). In every case their hit fraction is
-  within 0.007 of k = 32's, so a rough estimate of k from Task 1 is enough.
+  within 0.7 points of k = 32's, so a rough estimate of k from Task 1 is enough.
+- **No fixed rule wins everywhere** (LFU wins one case below), which is why
+  steps 3–4 learn the balance.
 - **No tuning for steps 3–4.** LeCaR's learning rate (0.45) and discount
   (0.005^(1/cache size)) come from its paper.
 
@@ -250,22 +264,25 @@ flowchart TD
 
 vLLM's default path is untouched unless `VLLM_PREFIX_EVICTION_POLICY=ONESHOT|FASTAGE|LECAR|LECAR3` is set (`LECAR` is plain LeCaR, for comparison).
 
-**Engine, mean hit fraction (24 runs):**
+**Engine, mean hit fraction (24 runs: 4 settings × 6 policies; each cell is
+one run's mean over its requests):**
 
-| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR | LeCaR3 | LeCaR3 vs LRU |
+| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR | LeCaR3 | LeCaR3 vs LRU (points) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | 0.377 | **0.394** | +19% |
-| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | 0.576 | **0.579** | +5% |
-| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.342 | 0.346 | +14% |
-| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | 0.482 | **0.508** | +17% |
+| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | 0.377 | **0.394** | +6.3 |
+| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | 0.576 | **0.579** | +2.8 |
+| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.342 | 0.346 | +4.2 |
+| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | 0.481 | **0.508** | +7.5 |
 
 - **Same ranking as offline**, every value within 0.014 of it.
-- **Who gains:** chat and agent. Full mix, 5,461 blocks: chat 0.404 → 0.587,
-  agent 0.525 → 0.716, and API doesn't lose (0.417 → 0.454).
-- **How much is the tag worth?** LeCaR3 vs plain LeCaR on the engine: +4.5%
-  and +5.6% where chat and agent history is under pressure (balanced 1,365;
-  full 5,461), +0.5% and +1.4% in the other two. Across all stress-test environments it is
-  +1–3% (section 3.3).
+- **The overall gain is modest (+3 to +8 points); the large effect is per
+  workload.** Full mix, 5,461 blocks: chat 0.404 → 0.587 (+18.3 points),
+  agent 0.525 → 0.716 (+19.1), and API doesn't lose (0.416 → 0.454, +3.7).
+- **How much is the tag worth?** LeCaR3 vs plain LeCaR on the engine: +1.7
+  and +2.7 points where chat and agent history is under pressure (balanced
+  1,365; full 5,461), +0.3 and +0.5 in the other two. Across all stress-test
+  environments it averages +0.3 points, and at most about +1 for any API
+  share and cache size (section 3.3).
 - **These gains are for tight caches.** Section 3 shows how they shrink as
   the cache grows.
 
@@ -306,12 +323,12 @@ rate and think time are varied separately.
 Same start rate (2/s) and think time (5 s) as in section 2, but new data. API
 shares of 50% and 75% are close to `mix_balanced` (43%) and `mix_full` (75%).
 
-| API share, blocks | LRU | LFU | LeCaR | LeCaR3 | LeCaR3 vs LRU | Samples where LeCaR3 ≥ best of LRU/FIFO/LFU |
+| API share, blocks | LRU | LFU | LeCaR | LeCaR3 | LeCaR3 vs LRU (points) | Samples where LeCaR3 ≥ best baseline |
 | --- | --- | --- | --- | --- | --- | --- |
-| 50%, 1,365 | 0.266 | 0.301 | 0.306 | **0.322** | +21% | 5/5 |
-| 50%, 5,461 | 0.472 | 0.427 | 0.510 | **0.519** | +10% | 5/5 |
-| 75%, 1,365 | 0.238 | **0.319** | 0.278 | 0.289 | +22% | 0/5 (LFU wins) |
-| 75%, 5,461 | 0.389 | 0.418 | 0.435 | **0.456** | +17% | 5/5 |
+| 50%, 1,365 | 0.266 | 0.301 | 0.306 | **0.322** | +5.6 | 5/5 |
+| 50%, 5,461 | 0.472 | 0.427 | 0.510 | **0.519** | +4.6 | 5/5 |
+| 75%, 1,365 | 0.238 | **0.319** | 0.278 | 0.289 | +5.1 | 0/5 (LFU wins) |
+| 75%, 5,461 | 0.389 | 0.418 | 0.435 | **0.456** | +6.7 | 5/5 |
 
 The same picture as the original sample: large gains over LRU, best in 3 of
 4, and LFU still wins with a tight cache and mostly API.
@@ -321,56 +338,58 @@ The same picture as the original sample: large gains over LRU, best in 3 of
 ![LeCaR3 vs best baseline](../m3-results/adaptivity/adaptivity.png)
 
 Each panel: think time (row) × cache (column); x = API share; one line per
-start rate; y = LeCaR3's gain over the best of LRU/FIFO/LFU in that
-environment (mean ± std over the 5 samples).
+start rate; y = LeCaR3 minus the best baseline in that environment, in
+points (mean ± std over the 5 samples).
 
-| Grouped by | LeCaR3 vs LRU (mean) | vs best baseline: mean (worst) |
+| Grouped by | LeCaR3 vs LRU, points (mean) | vs best baseline, points: mean (worst) |
 | --- | --- | --- |
-| Cache 1,365 / 5,461 / 16,384 | +10.4% / +5.5% / +1.4% | +4.0% (−9.6%) / +4.1% (−0.8%) / +1.0% (−0.1%) |
-| API share 0 / 25 / 50 / 75% | +1.2% / +3.7% / +6.9% / +11.2% | +1.2% / +3.7% / +5.1% / +2.2% (−9.6%) |
-| Think 1/1, 5/5, 20/20, 5/0.5 s | +3.6% / +7.9% / +7.9% / +3.5% | +2.3% / +3.5% / +4.2% / +2.1% |
-| Start rate 1 / 2 / 4 per s | +5.3% / +5.9% / +6.0% | +3.0% / +3.1% / +3.0% |
+| Cache 1,365 / 5,461 / 16,384 | +3.3 / +2.4 / +0.7 | +1.6 (−3.0) / +1.9 (−0.5) / +0.5 (−0.1) |
+| API share 0 / 25 / 50 / 75% | +0.6 / +1.5 / +2.6 / +3.7 | +0.6 / +1.5 / +2.1 / +1.1 (−3.0) |
+| Think 1/1, 5/5, 20/20, 5/0.5 s | +1.3 / +2.7 / +3.1 / +1.3 | +0.9 / +1.5 / +2.0 / +0.9 |
+| Start rate 1 / 2 / 4 per s | +2.0 / +2.2 / +2.2 | +1.3 / +1.4 / +1.3 |
 
-- **It never collapses.** LeCaR3 is at least as good as LRU in 134 of 144
-  environments and never more than 0.8% worse. It is within 1% of the best
-  baseline in 137 of 144.
+- **It never collapses.** LeCaR3 is at least as good as LRU in 129 of 144
+  environments and never more than 0.5 points worse. It is within 1 point of
+  the best baseline in 138 of 144.
 - **How much it gains depends on the environment:**
-  - **Cache pressure matters most:** +10.4% → +1.4% over LRU as the cache
-    grows. When little must be evicted, all policies look alike.
-  - **More API traffic, more to gain** (+1.2% → +11.2%): more single-use
-    blocks to evict first.
-  - **Longer think times help it** (+3.6% at 1 s vs +7.9% at 5–20 s): history
-    waits longer, so LRU loses it more easily. A fast agent (5/0.5 s) halves
-    the gain.
-  - **The start rate barely matters** (+5.3% to +6.0%).
+  - **Cache pressure matters most:** +3.3 → +0.7 points over LRU as the
+    cache grows. When little must be evicted, all policies look alike.
+  - **More API traffic, more to gain** (+0.6 → +3.7 points): more
+    single-use blocks to evict first.
+  - **Longer think times help it** (+1.3 points at 1 s vs +2.7–3.1 at
+    5–20 s): history waits longer, so LRU loses it more easily. A fast agent
+    (5/0.5 s) halves the gain (+2.7 → +1.3).
+  - **The start rate barely matters** (+2.0 to +2.2 points).
 - **The one weak spot:** a tight cache (1,365 blocks), 75% API and think times
-  of 5 s or more. LFU wins there by 4.8–9.6% (6 of 144 environments). LeCaR3
-  leans towards LFU, but not fully. With a fast agent the gap shrinks to 1.5%.
+  of 5 s or more. LFU is ahead there by 1.5–3.0 points (6 of 144
+  environments). LeCaR3 leans towards LFU, but not fully. With a fast agent
+  the gap shrinks to at most 0.5 points.
 
 ### 3.3 How much is the tag worth? LeCaR3 vs LeCaR
 
-Mean gain of LeCaR3 over plain LeCaR (which has no tag), averaged over start
-rates and think times:
+Mean gain of LeCaR3 over plain LeCaR (which has no tag), in points, averaged
+over start rates and think times:
 
 | API share | 1,365 blocks | 5,461 blocks | 16,384 blocks |
 | --- | --- | --- | --- |
-| 0% | −1.1% | −0.3% | 0.0% |
-| 25% | +1.3% | +0.3% | 0.0% |
-| 50% | +2.2% | +1.2% | 0.0% |
-| 75% | +2.3% | +2.6% | +0.3% |
+| 0% | −0.5 | −0.2 | 0.0 |
+| 25% | +0.6 | +0.2 | 0.0 |
+| 50% | +0.8 | +0.6 | 0.0 |
+| 75% | +0.7 | +1.1 | +0.1 |
 
-The tag adds **about +1–3% when there is API traffic and the cache is under
-pressure** (up to +6.7% in a single environment), and nothing otherwise. With
-no API traffic, the third expert only duplicates LRU and costs about 1%. Most
-of LeCaR3's gain over LRU comes from LeCaR's learning itself.
+The tag adds **about +0.5–1 point when there is API traffic and the cache is
+under pressure** (up to +2.2 in a single environment), and nothing otherwise.
+With no API traffic, the third expert only duplicates LRU and costs up to
+0.5 points. Most of LeCaR3's gain over LRU comes from LeCaR's learning itself.
 
 ### 3.4 Our timing assumptions
 
 - **Milestone 2's chat** (`m2_chat_timing.csv`): with 0.5–20 s think times
   and 0.5–8 new conversations/s, LRU is best or tied in all 15 combinations.
   Hit fractions move a lot in small caches (0.32–0.71 at 682 blocks).
-- **A fast agent** (the 5/0.5 s row above) halves LeCaR3's gain, but LeCaR3
-  never falls more than 1.5% below the best baseline.
+- **A fast agent** (the 5/0.5 s row above, offline) halves LeCaR3's gain
+  over LRU (+2.7 → +1.3 points), but LeCaR3 never falls more than 0.5 points
+  below the best baseline.
 
 ### 3.5 On the engine
 
@@ -379,30 +398,32 @@ sample (seed 1). Around a centre point (50% API, 2/s, 5 s think time, 5,461
 blocks) one factor changes at a time, plus the weak spot found offline; each
 environment runs LRU, FIFO, LFU, LeCaR and LeCaR3 (60 engine runs).
 
-| Environment (rest as the centre) | LeCaR3 vs LRU: engine (offline) | vs best of LRU/FIFO/LFU: engine (offline) | vs LeCaR (engine) |
+All columns are in points.
+
+| Environment (rest as the centre) | LeCaR3 vs LRU: engine (offline) | vs best baseline: engine (offline) | vs LeCaR (engine) |
 | --- | --- | --- | --- |
-| Centre | +8.4% (+6.5%) | +8.4% (+6.5%) | +3.4% |
-| API 0% | +0.1% (+0.3%) | +0.1% (+0.3%) | +0.1% |
-| API 25% | +1.4% (+0.2%) | +1.4% (+0.2%) | +0.2% |
-| API 75% | +16.7% (+15.9%) | +7.8% (+8.4%) | +4.0% |
-| Start 1/s | +6.5% (+5.6%) | +6.5% (+5.6%) | +2.6% |
-| Start 4/s | +9.6% (+8.1%) | +9.6% (+8.1%) | +1.0% |
-| Think 1/1 s | +0.8% (+0.5%) | +0.8% (+0.5%) | −0.7% |
-| Think 20/20 s | +18.9% (+15.8%) | +18.9% (+15.8%) | +7.6% |
-| Think 5/0.5 s (fast agent) | +1.8% (+1.8%) | +1.8% (+1.8%) | −0.8% |
-| 1,365 blocks | +18.2% (+15.4%) | +9.4% (+10.5%) | +3.8% |
-| 16,384 blocks | +0.4% (+0.4%) | +0.4% (+0.4%) | +0.2% |
-| 75% API, 1,365 blocks (weak spot) | +14.3% (+15.5%) | **−13.2%** (−12.4%) | −1.9% |
+| Centre | +4.1 (+3.2) | +4.1 (+3.2) | +1.7 |
+| API 0% | +0.1 (+0.2) | +0.1 (+0.2) | +0.1 |
+| API 25% | +0.8 (+0.1) | +0.8 (+0.1) | +0.1 |
+| API 75% | +6.6 (+6.3) | +3.3 (+3.6) | +1.8 |
+| Start 1/s | +3.4 (+2.9) | +3.4 (+2.9) | +1.4 |
+| Start 4/s | +4.5 (+3.8) | +4.5 (+3.8) | +0.5 |
+| Think 1/1 s | +0.5 (+0.3) | +0.5 (+0.3) | −0.4 |
+| Think 20/20 s | +7.9 (+6.6) | +7.9 (+6.6) | +3.5 |
+| Think 5/0.5 s (fast agent) | +1.0 (+1.0) | +1.0 (+1.0) | −0.4 |
+| 1,365 blocks | +5.0 (+4.3) | +2.8 (+3.0) | +1.2 |
+| 16,384 blocks | +0.2 (+0.2) | +0.2 (+0.2) | +0.1 |
+| 75% API, 1,365 blocks (weak spot) | +3.5 (+3.9) | **−4.3** (−4.1) | −0.6 |
 
 ![Stress test on the engine](../m3-results/adaptivity_engine/adaptivity_engine.png)
 
 - **The engine confirms the offline picture.** LeCaR3 beats LRU in all 12
   environments and the best baseline in 11; the weak spot (tight cache,
-  mostly API) reproduces, with LFU ahead by 13.2%.
+  mostly API) reproduces, with LFU ahead by 4.3 points (0.325 vs 0.282).
 - **Same trends:** the gain grows with API share and with longer think
   times, shrinks with a roomy cache or fast replies, and the start rate
   matters little.
-- **The tag on the engine:** LeCaR3 vs LeCaR ranges from −0.8% to +7.6%. It
+- **The tag on the engine:** LeCaR3 vs LeCaR ranges from −0.6 to +3.5 points. It
   helps most when history waits long (20 s) or API dominates, and costs a
   little when replies are fast.
 - **Offline vs engine:** median gap 0.002; 57 of 60 runs within 0.015. The
@@ -419,6 +440,10 @@ here: chat and agent timing is our assumption; the API trace is rebuilt from
 hashes; the 144-environment stress test is offline (12 environments were
 rerun on the engine on one held-out sample); and the gains
 are large only when the cache is under pressure.
+
+**Ablation gap:** we did not test a fixed tag-split rule (API by LFU,
+conversations by LRU) or LeCaR3 with frozen weights, so we can't yet separate
+the value of the tag-aware rules from the value of learning.
 
 ## Appendix: code and how to run it
 
@@ -440,6 +465,7 @@ run_adaptivity.py                                                       (stress 
 | `run_task2.py` | the finalists on the engine, compared with offline |
 | `adaptivity.py` | stress test: held-out samples × API share × start rate × think time × cache size; also re-checks Milestone 2's timing |
 | `run_adaptivity.py` | 12 of those environments on the engine, with the offline prediction next to each |
+| `points.py` | prints every gain in this README, in points, from the committed CSVs |
 | `tests/core/block/test_workload_evictor.py` | 29 tests: tag parsing, each policy's eviction order, LeCaR3's and LeCaR's learning and ghost lists, tags through the scheduler and the real allocator |
 
 Things to note:
