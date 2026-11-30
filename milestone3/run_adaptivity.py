@@ -110,26 +110,33 @@ def main():
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
+    plot(rows)
 
+
+def plot(rows):
+    """LeCaR3 − best of LRU/FIFO/LFU, in points, per environment (rows as in results.csv)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    envs = {}
+    for r in rows:
+        env = {"api_share": float(r["api_share"]), "start_rate": float(r["start_rate"]),
+               "think": (float(r["chat_think_s"]), float(r["agent_think_s"])),
+               "blocks": int(r["blocks"])}
+        envs.setdefault(name(env), {})[r["policy"]] = r
     labels, engine_gain, offline_gain = [], [], []
-    for env in envs:
-        part = {r["policy"]: r for r in rows if name(env) == name({
-            "api_share": r["api_share"], "start_rate": r["start_rate"],
-            "think": (r["chat_think_s"], r["agent_think_s"]), "blocks": r["blocks"]})}
+    for env_name, part in envs.items():
         for gains, key in ((engine_gain, "engine_hit"), (offline_gain, "offline_hit")):
-            best = max(part[b][key] for b in ("LRU", "FIFO", "LFU"))
-            gains.append(100 * (part["LECAR3"][key] / best - 1))
-        labels.append(name(env).replace("_", "\n"))
+            best = max(float(part[b][key]) for b in ("LRU", "FIFO", "LFU"))
+            gains.append(100 * (float(part["LECAR3"][key]) - best))
+        labels.append(env_name.replace("_", "\n"))
     fig, ax = plt.subplots(figsize=(14, 4.5), layout="constrained")
-    x = range(len(envs))
+    x = range(len(labels))
     ax.bar([i - 0.2 for i in x], engine_gain, width=0.4, label="engine")
     ax.bar([i + 0.2 for i in x], offline_gain, width=0.4, label="offline")
     ax.axhline(0, color="gray", linewidth=0.8)
     ax.set_xticks(list(x), labels, fontsize=7)
-    ax.set(ylabel="LeCaR3 vs best of LRU/FIFO/LFU (%)",
+    ax.set(ylabel="LeCaR3 − best of LRU/FIFO/LFU (points)",
            title="Stress test on the engine (seed 1), with the offline prediction")
     ax.legend()
     fig.savefig(RESULTS / "adaptivity_engine.png", dpi=150)

@@ -4,6 +4,11 @@ We research on factors and policies affecting prefix sharing in vLLM, v0 (commit
 
 There are three major milestones: 1. replace GPU with a **trace-driven simulator** 2. create a client server sending request (ShareGPT data) to vLLM, and test different factors' influences. 3. research on the best policy for mixed workload. 
 
+The central problem is an eviction policy that adapts to the workload and the environment:
+- **Sub-problem 1, the environment:** how cache size, block size and arrival speed change reuse (Milestone 2).
+- **Sub-problem 2, the workloads:** how chat, agent and API requests reuse the cache, alone and when they share it (Milestone 3, Task 1).
+- **Goal:** an adaptive policy for the mix, then a stress test of it (Milestone 3, Task 2).
+
 
 | Milestone | What | Where |
 | --- | --- | --- |
@@ -117,7 +122,7 @@ Decisions that limit how far the results carry over to real serving.
   and 120 s of the Bailian trace. Main results use one sample (seed 42). We
   re-tested Task 2 offline on 5 more samples, and M2's baseline on 5 seeds.
 - **Made-up sending times.** ShareGPT and AgentBank have no timestamps. New
-  conversations start as a Poisson process at 2/s and each follow-up answer is sent after an exponential think time with a mean of 5 s. In reality, agents likely answer much faster. When we vary both in Milestone 3, the start time barely changes LeCaR3's gain over LRU, while think time does. LeCaR3 stays at least as good as LRU in 134 of 144 environments, so the rankings hold; only the size of the gain changes.
+  conversations start as a Poisson process at 2/s and each follow-up answer is sent after an exponential think time with a mean of 5 s. In reality, agents likely answer much faster. When we vary both in Milestone 3 (offline), the start time barely changes LeCaR3's gain over LRU, while think time does: with 0.5 s agent turns the gain over LRU falls from +2.7 to +1.3 points. LeCaR3 stays at least as good as LRU in 129 of 144 environments and is never more than 0.5 points worse, so the rankings hold; only the size of the gain changes.
 - **Context limit 8,192 tokens.** We limit conversations to a maximum turn, although none are cut off in our samples. Additionally, longer API requests are dropped, which occur in 10 of our 3,076 samples.
 - **Cleaning.** System messages and conversations that don't alternate between
   user and assistant are dropped; prompts use Qwen2.5's chat template, so the
@@ -161,9 +166,12 @@ Decisions that limit how far the results carry over to real serving.
   (5 held-out samples across API shares, arrival rates, think times and cache
   sizes), which is offline; 12 of its environments were rerun on the engine
   (one held-out sample).
-- **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +10.4%
-  with a 1,365-block cache but +1.4% with 16,384 blocks, so the headline
-  +5–19% is a tight-cache result.
+- **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +3.3
+  points with a 1,365-block cache but +0.7 points with 16,384 blocks, so the
+  headline +3 to +8 points is a tight-cache result.
+- **Ablation gap.** We did not test a fixed tag-split rule (API by LFU,
+  conversations by LRU) or LeCaR3 with frozen weights, so we can't yet
+  separate the value of the tag-aware rules from the value of learning.
 - **Offline simulator.** A simulator script is used to initially screen through many possible policies, before they are run on the engine. For policies that passed, the simulator matches the engine within
   0.014 on Task 2 and with a median gap of 0.002 on the engine stress test
   (largest 0.032, for LFU), with a fixed answer time.

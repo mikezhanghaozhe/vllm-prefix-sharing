@@ -16,9 +16,9 @@ We count them **once, when the request is first scheduled** (we ignore the later
 
 | Metric | Definition |
 | --- | --- |
-| Hit fraction | hit blocks × 16 ÷ prompt tokens, per request: the share of prefill skipped |
+| Hit fraction | hit blocks × 16 ÷ prompt tokens, per request: the share of prefill skipped. The mean is unweighted (each request counts once) |
 | Hits per block | how many requests reused each block |
-| Reuse gap | time between two uses of a block while it stays cached |
+| Reuse gap | recorded only when a block gets a hit, measured from when it was cached or last hit. Blocks that are never reused have no gap (they show up as 0 hits per block). An evicted block that is requested again is a miss, not a gap |
 
 ## 3. Input and assumptions
 
@@ -99,6 +99,10 @@ all requests. For example, 0.726 means that on average
 | Highest single request | 0.991 | One request reused 99.1% of its prompt |
 | Most-reused block | hit by 354 of 355 requests | Qwen's system prompt, shared by almost every request |
 
+Nothing is evicted at 8 GiB, so LRU, FIFO and LFU give identical results
+(0.726), and the baseline figures (`baseline_cdfs.png`, `hit_by_turn.png`)
+hold for every policy.
+
 ### 7.2 Cache size and eviction policy (multi-turn, block size 16)
 
 | Cache size (blocks) | LRU | FIFO | LFU |
@@ -156,3 +160,21 @@ all requests. For example, 0.726 means that on average
   time and 0.322 with 20 s. LRU is best (or tied) in all 15 combinations we
   tried. FIFO beats LFU except in two cases at 5,461 blocks (20 s think time,
   or 8 new conversations/s). With a big cache the values barely move.
+
+## 9. Choosing the study environment
+
+We pick a representative setting where eviction matters, not one where our
+policy looks best:
+
+- **Cache size:** tight (1,365 and 5,461 blocks), because the policy only
+  matters under eviction. The Milestone 3 mix needs about 98,000 blocks to
+  never evict.
+- **Block size:** 16 tokens. It is vLLM's default and balances reuse
+  (smaller blocks catch more: 8 / 16 / 32 → 0.764 / 0.726 / 0.652) against
+  more blocks to hash and track. Block size was only tested with LRU.
+- **Arrival speed:** ShareGPT has no timestamps, so new conversations start
+  at 2/s (Poisson) and users reply after an exponential think time with a
+  mean of 5 s. Arrival speed acts like cache size: slower turns or more users
+  mean more conversations waiting. At 682 blocks, LRU reaches 0.712 / 0.410 /
+  0.322 at 0.5 / 5 / 20 s think time (offline), and the ranking holds in all
+  15 combinations (`m3-results/adaptivity/m2_chat_timing.csv`).

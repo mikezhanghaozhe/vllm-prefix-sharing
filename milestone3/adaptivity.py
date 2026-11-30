@@ -123,8 +123,11 @@ def main():
                 print(f"seed {seed} start {start_rate}/s think {chat_think}/{agent_think} s done",
                       flush=True)
     write_csv(args.output / "adaptivity.csv", rows)
+    summarize(rows)
 
-    # One row per environment: means over the 5 held-out samples.
+
+def summarize(rows):
+    """One row per environment (means over the 5 held-out samples), and the figure."""
     hit = {(r["seed"], r["api_share"], r["start_rate"], r["chat_think_s"], r["agent_think_s"],
             r["blocks"], r["policy"]): r["mean_hit_fraction"] for r in rows}
     summary = []
@@ -133,14 +136,17 @@ def main():
             for chat_think, agent_think in THINK_S:
                 for blocks in BLOCKS:
                     env = (share, start_rate, chat_think, agent_think, blocks)
-                    gain = {"LRU": [], "best": [], "LeCaR": []}
+                    gain = {"LRU": [], "best": [], "LeCaR": []}   # relative, %
+                    pts = {"LRU": [], "best": [], "LeCaR": []}    # absolute, points
                     wins = 0
                     for seed in SEEDS:
                         value = hit[(seed, *env, "LeCaR3")]
                         best = max(hit[(seed, *env, b)] for b in BASELINES)
-                        gain["LRU"].append(100 * (value / hit[(seed, *env, "LRU")] - 1))
-                        gain["best"].append(100 * (value / best - 1))
-                        gain["LeCaR"].append(100 * (value / hit[(seed, *env, "LeCaR")] - 1))
+                        other = {"LRU": hit[(seed, *env, "LRU")], "best": best,
+                                 "LeCaR": hit[(seed, *env, "LeCaR")]}
+                        for k, v in other.items():
+                            gain[k].append(100 * (value / v - 1))
+                            pts[k].append(100 * (value - v))
                         wins += value >= best - 1e-9
                     summary.append({
                         "api_share": share, "start_rate": start_rate,
@@ -149,9 +155,13 @@ def main():
                         **{f"{p}_hit": round(mean(hit[(sd, *env, p)] for sd in SEEDS), 4)
                            for p in POLICIES},
                         "lecar3_vs_lru_pct": round(mean(gain["LRU"]), 1),
+                        "lecar3_vs_lru_pts": round(mean(pts["LRU"]), 2),
                         "lecar3_vs_best_baseline_pct": round(mean(gain["best"]), 1),
                         "lecar3_vs_best_baseline_std": round(stdev(gain["best"]), 1),
+                        "lecar3_vs_best_baseline_pts": round(mean(pts["best"]), 2),
+                        "lecar3_vs_best_baseline_pts_std": round(stdev(pts["best"]), 2),
                         "lecar3_vs_lecar_pct": round(mean(gain["LeCaR"]), 1),
+                        "lecar3_vs_lecar_pts": round(mean(pts["LeCaR"]), 2),
                         "seeds_lecar3_at_least_best_baseline": wins,
                     })
     write_csv(RESULTS / "summary.csv", summary)
@@ -170,14 +180,14 @@ def main():
                         and r["agent_think_s"] == agent_think and r["blocks"] == blocks
                         and r["start_rate"] == start_rate]
                 ax.errorbar([100 * r["api_share"] for r in part],
-                            [r["lecar3_vs_best_baseline_pct"] for r in part],
-                            yerr=[r["lecar3_vs_best_baseline_std"] for r in part],
+                            [r["lecar3_vs_best_baseline_pts"] for r in part],
+                            yerr=[r["lecar3_vs_best_baseline_pts_std"] for r in part],
                             capsize=3, marker="o", label=f"{start_rate:g} new conv/s")
             ax.axhline(0, color="gray", linewidth=0.8)
             ax.set_title(f"think chat {chat_think:g} s / agent {agent_think:g} s, "
                          f"{blocks} blocks (offline)", fontsize=9)
             if j == 0:
-                ax.set_ylabel("LeCaR3 vs best of\nLRU/FIFO/LFU (%)")
+                ax.set_ylabel("LeCaR3 − best of\nLRU/FIFO/LFU (points)")
             if i == len(THINK_S) - 1:
                 ax.set_xlabel("API share of requests (%)")
     axes[0][-1].legend(fontsize=7)
