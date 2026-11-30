@@ -117,7 +117,7 @@ Decisions that limit how far the results carry over to real serving.
   and 120 s of the Bailian trace. Main results use one sample (seed 42). We
   re-tested Task 2 offline on 5 more samples, and M2's baseline on 5 seeds.
 - **Made-up sending times.** ShareGPT and AgentBank have no timestamps. New
-  conversations start as a Poisson process at 2/s and each follow-up answer is sent after an exponential think time with a mean of 5 s. In reality, agents likely answer much faster. When we vary both in Milestone 3, the start time barely changes LeCaR3's gain over LRU, while think time does. However, LeCaR3 performs the best across all timings, showing rankings hold when conversation times are adjusted.
+  conversations start as a Poisson process at 2/s and each follow-up answer is sent after an exponential think time with a mean of 5 s. In reality, agents likely answer much faster. When we vary both in Milestone 3, the start time barely changes LeCaR3's gain over LRU, while think time does. LeCaR3 stays at least as good as LRU in 134 of 144 environments, so the rankings hold; only the size of the gain changes.
 - **Context limit 8,192 tokens.** We limit conversations to a maximum turn, although none are cut off in our samples. Additionally, longer API requests are dropped, which occur in 10 of our 3,076 samples.
 - **Cleaning.** System messages and conversations that don't alternate between
   user and assistant are dropped; prompts use Qwen2.5's chat template, so the
@@ -125,7 +125,7 @@ Decisions that limit how far the results carry over to real serving.
   more or less).
 - **Agent sample.** 3 of AgentBank's 16 tasks, sampled in proportion to their
   size (about 49 webshop, 48 alfworld, 3 intercode_bash).
-- **API trace rebuilt from hashes.** Trace B has no text, only one hash per 16-token block, so each hash becomes 16 synthetic tokens This means requests share exactly the same blocks as in the real trace, but the tokens themselves are not the real text. All rows of
+- **API trace rebuilt from hashes.** Trace B has no text, only one hash per 16-token block, so each hash becomes 16 synthetic tokens. This means requests share exactly the same blocks as in the real trace, but the tokens themselves are not the real text. All rows of
   type "api" and "text" are treated as one workload. Answers use synthetic
   tokens that never match a later prompt. Only trace B and 2 of its 120 minutes
   are used (other windows only in the offline re-test).
@@ -163,6 +163,6 @@ Decisions that limit how far the results carry over to real serving.
 - **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +11%
   with a 1,365-block cache but +1.5% with 16,384 blocks, so the headline
   +5–19% is a tight-cache result.
-- **Offline simulator.** An simulator script is used to initially screen through many possible policies, before they are run on the engine. For policies that passed, the simulator matches the engine within
+- **Offline simulator.** A simulator script is used to initially screen through many possible policies, before they are run on the engine. For policies that passed, the simulator matches the engine within
   0.014, with a fixed answer time.
 - **Belady is a greedy reference, not a proven optimum.** It evicts the block needed furthest in the future, which is optimal when every block hit counts on its own. In prefix caching a block only counts if all blocks before it also hit, so a better eviction policy could exist.

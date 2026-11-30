@@ -5,13 +5,13 @@ How to run it: see the [root README](../README.md).
 ## 1. Problem
 
 When two requests start with the same tokens, vLLM can reuse the KV cache
-for the first instead of recomputing it twice. This is called sharing a prefix. In this milestone, we measure how prefill helps a chatbot's efficiency by replaying ShareGPT conversations through our simulator in two ways: **single-turn** (each conversation's first message only, so any reuse is between different users) and **multi-turn** (whole conversations, where each new turn resends the earlier ones). For each, we measure the fraction of every request served from the cache, the number of hits per cache block, and the time between reuses of a block. We also test how varying the **cache size**, **block size** and **eviction policy** affects reuse.
+for the first instead of recomputing it twice. This is called sharing a prefix. In this milestone, we measure how prefix sharing helps a chatbot's efficiency by replaying ShareGPT conversations through our simulator in two ways: **single-turn** (each conversation's first message only, so any reuse is between different users) and **multi-turn** (whole conversations, where each new turn resends the earlier ones). For each, we measure the fraction of every request served from the cache, the number of hits per cache block, and the time between reuses of a block. We also test how varying the **cache size**, **block size** and **eviction policy** affects reuse.
 
 ## 2. Metrics
 
 The cache is made of **blocks** of 16 tokens each. A block matches only if its
-tokens *and every block before it* matches. A **hits** occurs when the leading
-blocks of its prompt exits in the cache, so vLLM does not need to recompute them, saving time and energy.
+tokens *and every block before it* match. A **hit** occurs when the leading
+blocks of a prompt exist in the cache, so vLLM does not need to recompute them, saving time and energy.
 We count them **once, when the request is first scheduled** (we ignore the later steps in decoding).
 
 | Metric | Definition |
@@ -97,7 +97,7 @@ all requests. For example, 0.726 means that on average
 | --- | --- | --- |
 | Mean hit fraction | **0.726** | On average, 72.6% of each request's prompt came from the cache |
 | Highest single request | 0.991 | One request reused 99.1% of its prompt |
-| Most-reused block | hit by 354 of 355 requests | Qwen's system prompt, shared by every request |
+| Most-reused block | hit by 354 of 355 requests | Qwen's system prompt, shared by almost every request |
 
 ### 7.2 Cache size and eviction policy (multi-turn, block size 16)
 
@@ -107,7 +107,7 @@ all requests. For example, 0.726 means that on average
 | 1,365 | **0.522** | 0.488 | 0.422 |
 | 5,461 | **0.726** | 0.707 | 0.700 |
 | 10,922 and above | 0.726 | 0.726 | 0.726 |
-2
+
 ### 7.3 Block size (LRU)
 
 | Block size (tokens) | Single-turn | Multi-turn, 8 GiB cache | Multi-turn, 0.25 GiB cache |
@@ -125,7 +125,7 @@ all requests. For example, 0.726 means that on average
   conversation's blocks before they have been reused. From 10,922 blocks up
   nothing is evicted, so all policies tie.
 - **LRU at 1 GiB evicts 3,137 blocks yet loses no hits**
-  (`cache_size_sweep.png`): it only evicts blocks no one needs again.w
+  (`cache_size_sweep.png`): it only evicts blocks no one needs again.
 - **Single-turn never changes** (0.231 at every size and policy): each request
   grabs the shared system-prompt block before anything is evicted.
 - **Smaller blocks catch more reuse** (`block_size.png`): only full blocks

@@ -37,13 +37,9 @@ everything else vLLM does unchanged. That's why `scheduler.py` and
 
 ## Trace format and matching
 
-One JSON object per line:
-
-## Trace format and matching
-
 The trace is a JSONL file, with one JSON object per line, each describing one
 request and its recorded response. Each line uses **one** of these three
-formats, although a file contain multiple formats:
+formats, although a file can contain multiple formats:
 
 **Text prompt** (for `/v1/completions`):
 
@@ -72,7 +68,7 @@ prompt tokens.
 
 - **KV cache size:** blocks = simulated memory ÷ the model's KV bytes per
   block. `--num-gpu-blocks-override` takes precedence.
-- **Latency** We did not add latency to the simulator
+- **Latency:** We did not add latency to the simulator
 - **On a machine with a GPU,** set `VLLM_FORCE_SIMULATOR=1` (added in
   Milestone 2) to use the simulator anyway.
-- **Simulator tight couping:** The following issue does not affect the correctness and is self-contained. The initial implementation of the simulator assumes that trace does not have a pre-assigned ID. However, in Milestone 2/3, we do have a trace ID and it prevents two requests with the same prompt mixing up the response. We then decided to prioritize on the trace ID, while leaving the old approach as a fallback (making the logic a bit complicated). Additionally, this approach relies on trace ID (produced by milestone2/run.py) having the same format as vLLM produced ID. 
+- **Simulator tight coupling:** The following issue does not affect the correctness and is self-contained. The initial implementation of the simulator assumes that trace does not have a pre-assigned ID. However, in Milestone 2/3, we do have a trace ID and it prevents two requests with the same prompt mixing up the response. We then decided to prioritize on the trace ID, while leaving the old approach as a fallback (making the logic a bit complicated). Additionally, this approach relies on trace ID (produced by milestone2/run.py) having the same format as vLLM produced ID. 
