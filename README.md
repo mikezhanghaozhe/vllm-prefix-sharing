@@ -103,8 +103,8 @@ in mean hit fraction); `analyze.py` also writes them to `summary.csv`.
 ## 4. Milestone 3: mixed workloads
 
 Inputs (AgentBank and the Bailian trace) and all commands are in
-[milestone3/README.md, section 13](milestone3/README.md#13-run-it). Engine runs
-take about 2¼ h in total (Task 1 ~1 h, Task 2 ~75 min); the offline scripts take a few minutes. Results are
+[milestone3/README.md, appendix](milestone3/README.md#appendix-code-and-how-to-run-it). Engine runs
+take about 2½ h in total (Task 1 ~1 h, Task 2 ~90 min), plus ~4.5 h for the engine stress test; the offline scripts take a few minutes. Results are
 committed in [`m3-results/`](m3-results/README.md) (small CSVs, force-added
 because `*.csv` is gitignored, and figures); raw runs stay in `runs/`.
 
@@ -159,10 +159,12 @@ Decisions that limit how far the results carry over to real serving.
   after preemption is ignored.
 - **Policies designed on the reported cases.** Mitigated by the stress test
   (5 held-out samples across API shares, arrival rates, think times and cache
-  sizes), which is offline apart from one engine spot check.
-- **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +11%
-  with a 1,365-block cache but +1.5% with 16,384 blocks, so the headline
+  sizes), which is offline; 12 of its environments were rerun on the engine
+  (one held-out sample).
+- **Gains depend on cache pressure.** LeCaR3's gain over LRU averages +10.4%
+  with a 1,365-block cache but +1.4% with 16,384 blocks, so the headline
   +5–19% is a tight-cache result.
 - **Offline simulator.** A simulator script is used to initially screen through many possible policies, before they are run on the engine. For policies that passed, the simulator matches the engine within
-  0.014, with a fixed answer time.
+  0.014 on Task 2 and with a median gap of 0.002 on the engine stress test
+  (largest 0.032, for LFU), with a fixed answer time.
 - **Belady is a greedy reference, not a proven optimum.** It evicts the block needed furthest in the future, which is optimal when every block hit counts on its own. In prefix caching a block only counts if all blocks before it also hit, so a better eviction policy could exist.

@@ -5,16 +5,18 @@ Small, final results only. Raw runs stay in the gitignored `runs/` folder.
 **Engine** = real vLLM with the trace-driven simulator (Milestone 1), replayed
 in real time. **Offline** = our Python copy of vLLM's prefix cache
 (`milestone3/offline.py`), used to screen policies; it matched the engine
-within 0.014 on every case we compared.
+within 0.014 on the Task 2 runs and with a median gap of 0.002 on the 60
+stress-test runs (largest 0.032, for LFU).
 
 | Folder | Source | What |
 | --- | --- | --- |
 | `task1/` | **Engine**, 18 runs | LRU/FIFO/LFU per workload; reuse gaps |
 | `task2/` | **Offline** | All 12 policies on both mixes (three figures) |
-| `task2_engine/` | **Engine**, 20 runs | The 5 policies implemented in vLLM (LRU, LFU, OneShotAPIFirst, FastAge32, LeCaR3), with the offline prediction next to each |
-| `adaptivity/` | **Offline** (+ one 4-run engine spot check, in milestone3 README §3) | Stress test: LeCaR3 vs LRU/FIFO/LFU/LeCaR on held-out samples over API share, start rate, think time and cache size; Milestone 2 timing re-check |
+| `task2_engine/` | **Engine**, 24 runs | The 6 policies run in vLLM (LRU, LFU, OneShotAPIFirst, FastAge32, LeCaR, LeCaR3), with the offline prediction next to each |
+| `adaptivity/` | **Offline** | Stress test: LeCaR3 vs LRU/FIFO/LFU/LeCaR on held-out samples over API share, start rate, think time and cache size; Milestone 2 timing re-check |
+| `adaptivity_engine/` | **Engine**, 60 runs | 12 of the stress-test environments (one held-out sample), with the offline prediction next to each |
 
-Belady, ProtectReused, APIFirst, FastAge8/128 and LeCaR exist only offline
+Belady, ProtectReused, APIFirst and FastAge8/128 exist only offline
 (Belady needs to know future requests, so it can't run in vLLM).
 
 ## Task 1: best policy per workload (engine runs)
@@ -104,17 +106,17 @@ traffic: 0.348 vs 0.367).
 ## Task 2 on the engine (`task2_engine/`)
 
 The finalists as vLLM evictors (`WorkloadEvictor` in `vllm/core/evictor.py`;
-`VLLM_PREFIX_EVICTION_POLICY=ONESHOT|FASTAGE|LECAR3`), 20 engine runs
+`VLLM_PREFIX_EVICTION_POLICY=ONESHOT|FASTAGE|LECAR|LECAR3`), 24 engine runs
 (`milestone3/run_task2.py`). Each block's workload comes from the request that
 cached it. Mean fraction of prompt prefill skipped; every overall value is
 within 0.014 of the offline prediction (`results.csv` has both).
 
-| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR3 | LeCaR3 vs LRU |
-| --- | --- | --- | --- | --- | --- | --- |
-| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | **0.394** | +19% |
-| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | **0.579** | +5% |
-| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.346 | +14% |
-| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | **0.508** | +17% |
+| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR | LeCaR3 | LeCaR3 vs LRU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | 0.377 | **0.394** | +19% |
+| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | 0.576 | **0.579** | +5% |
+| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.342 | 0.346 | +14% |
+| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | 0.482 | **0.508** | +17% |
 
 ![Finalists on the engine](task2_engine/policies_engine.png)
 
@@ -136,3 +138,16 @@ LRU/FIFO/LFU.
 
 Described in
 [milestone3/README.md §3](../milestone3/README.md#3-stress-test-does-lecar3-adapt).
+
+## Stress test on the engine (`adaptivity_engine/`)
+
+`milestone3/run_adaptivity.py`: 12 of the stress-test environments on the
+engine (one held-out sample), with the offline prediction next to each. y is
+LeCaR3's gain over the best of LRU/FIFO/LFU.
+
+![Stress test on the engine](adaptivity_engine/adaptivity_engine.png)
+
+LeCaR3 beats LRU in all 12 environments and the best baseline in 11; the
+exception is the weak spot found offline (75% API, 1,365 blocks), where LFU
+wins by 13.2%. Described in
+[milestone3/README.md §3.5](../milestone3/README.md#35-on-the-engine).

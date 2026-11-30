@@ -10,7 +10,7 @@ Results: [m3-results/](../m3-results/README.md). How to run: [appendix](#appendi
 | [0. Setup](#0-setup) | What data, what environment, which tools, and why? | — |
 | [1. Task 1](#1-task-1-how-the-workloads-differ) | How does each workload reuse the cache? | Engine |
 | [2. Task 2](#2-task-2-a-policy-for-the-mix) | Which policy works best on the mix, if we know each request's workload? | Offline (design), engine (confirm) |
-| [3. Stress test](#3-stress-test-does-lecar3-adapt) | Does the chosen policy hold beyond the setup it was designed in? | Offline + engine spot check |
+| [3. Stress test](#3-stress-test-does-lecar3-adapt) | Does the chosen policy hold beyond the setup it was designed in? | Offline (144 environments) + engine (12 environments) |
 
 **Engine** = real vLLM (API server, scheduler, prefix cache, evictor) with the
 GPU replaced by our trace simulator. **Offline** = a Python copy of vLLM's
@@ -109,7 +109,7 @@ All three on one timeline from 0; each conversation keeps its own timing.
 The offline simulator walks through requests in time order: it hashes each
 prompt like vLLM, counts the leading cached blocks as hits, adds the missing
 blocks (evicting with the policy when full), and frees a request's blocks when
-it finishes. We have tested it against vLLM and the error are very minor and acceptable for quick experiments.
+it finishes. We have tested it against vLLM and the errors are very minor and acceptable for quick experiments: within 0.014 on the Task 2 engine runs, and a median gap of 0.002 over 60 stress-test engine runs (largest 0.032, for LFU), with no ranking changed.
 
 ### 0.5 Baselines and upper bound
 
@@ -234,23 +234,23 @@ flowchart TD
 | `core/evictor.py` | `WorkloadEvictor`: the three policies | vLLM has only LRU (plus our FIFO/LFU) |
 | `core/block/prefix_caching_block.py` | pass the block's hash to `admit()` | LeCaR3 remembers evicted blocks by hash (block IDs get reused) |
 
-vLLM's default path is untouched unless `VLLM_PREFIX_EVICTION_POLICY=ONESHOT|FASTAGE|LECAR3` is set.
+vLLM's default path is untouched unless `VLLM_PREFIX_EVICTION_POLICY=ONESHOT|FASTAGE|LECAR|LECAR3` is set (`LECAR` is plain LeCaR, for comparison).
 
-**Engine, mean hit fraction (20 runs):**
+**Engine, mean hit fraction (24 runs):**
 
-| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR3 | LeCaR3 vs LRU |
-| --- | --- | --- | --- | --- | --- | --- |
-| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | **0.394** | +19% |
-| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | **0.579** | +5% |
-| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.346 | +14% |
-| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | **0.508** | +17% |
+| Mix, blocks | LRU | LFU | OneShotAPIFirst | FastAge32 | LeCaR | LeCaR3 | LeCaR3 vs LRU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| balanced, 1365 | 0.331 | 0.340 | 0.376 | 0.381 | 0.377 | **0.394** | +19% |
+| balanced, 5461 | 0.550 | 0.471 | 0.553 | 0.568 | 0.576 | **0.579** | +5% |
+| full, 1365 | 0.304 | **0.368** | 0.343 | 0.339 | 0.342 | 0.346 | +14% |
+| full, 5461 | 0.433 | 0.471 | 0.483 | 0.498 | 0.482 | **0.508** | +17% |
 
 - **Same ranking as offline**, every value within 0.014 of it.
 - **Who gains:** chat and agent. Full mix, 5,461 blocks: chat 0.404 → 0.587,
   agent 0.525 → 0.716, and API doesn't lose (0.417 → 0.454).
-- **How much is the tag worth?** LeCaR3 vs plain LeCaR (offline): +5.3% and
-  +3.9% where chat and agent history is under pressure (balanced 1,365; full
-  5,461), a tie in the other two. Across all stress-test environments it is
+- **How much is the tag worth?** LeCaR3 vs plain LeCaR on the engine: +4.5%
+  and +5.6% where chat and agent history is under pressure (balanced 1,365;
+  full 5,461), +0.5% and +1.4% in the other two. Across all stress-test environments it is
   +1–3% (section 3.3).
 - **These gains are for tight caches.** Section 3 shows how they shrink as
   the cache grows.
@@ -272,7 +272,7 @@ the expert derived from it, and evidence on vLLM and across environments.
 
 ## 3. Stress test: does LeCaR3 adapt?
 
-`adaptivity.py`, offline, results in `m3-results/adaptivity/`. LeCaR3 is
+`adaptivity.py`, offline, results in `m3-results/adaptivity/` (12 of these environments are rerun on the engine in 3.5). LeCaR3 is
 frozen and compared with LRU, FIFO, LFU and plain LeCaR on 5 **held-out
 samples** (seeds 1–5 for chat and agent, each with a different Bailian
 window), across **144 environments**:
@@ -360,16 +360,50 @@ of LeCaR3's gain over LRU comes from LeCaR's learning itself.
 
 ### 3.5 On the engine
 
-Spot check on held-out data (seed 1, 50% API, 2,730 blocks), engine vs
-offline: LRU 0.366 / 0.367, LFU 0.349 / 0.346, FastAge32 0.429 / 0.429,
-LeCaR3 0.443 / 0.442. All within 0.003, with the same ranking. The rest of
-this section is offline only.
+`run_adaptivity.py`, results in `m3-results/adaptivity_engine/`. One held-out
+sample (seed 1). Around a centre point (50% API, 2/s, 5 s think time, 5,461
+blocks) one factor changes at a time, plus the weak spot found offline; each
+environment runs LRU, FIFO, LFU, LeCaR and LeCaR3 (60 engine runs).
+
+| Environment (rest as the centre) | LeCaR3 vs LRU: engine (offline) | vs best of LRU/FIFO/LFU: engine (offline) | vs LeCaR (engine) |
+| --- | --- | --- | --- |
+| Centre | +8.4% (+6.5%) | +8.4% (+6.5%) | +3.4% |
+| API 0% | +0.1% (+0.3%) | +0.1% (+0.3%) | +0.1% |
+| API 25% | +1.4% (+0.2%) | +1.4% (+0.2%) | +0.2% |
+| API 75% | +16.7% (+15.9%) | +7.8% (+8.4%) | +4.0% |
+| Start 1/s | +6.5% (+5.6%) | +6.5% (+5.6%) | +2.6% |
+| Start 4/s | +9.6% (+8.1%) | +9.6% (+8.1%) | +1.0% |
+| Think 1/1 s | +0.8% (+0.5%) | +0.8% (+0.5%) | −0.7% |
+| Think 20/20 s | +18.9% (+15.8%) | +18.9% (+15.8%) | +7.6% |
+| Think 5/0.5 s (fast agent) | +1.8% (+1.8%) | +1.8% (+1.8%) | −0.8% |
+| 1,365 blocks | +18.2% (+15.4%) | +9.4% (+10.5%) | +3.8% |
+| 16,384 blocks | +0.4% (+0.4%) | +0.4% (+0.4%) | +0.2% |
+| 75% API, 1,365 blocks (weak spot) | +14.3% (+15.5%) | **−13.2%** (−12.4%) | −1.9% |
+
+![Stress test on the engine](../m3-results/adaptivity_engine/adaptivity_engine.png)
+
+- **The engine confirms the offline picture.** LeCaR3 beats LRU in all 12
+  environments and the best baseline in 11; the weak spot (tight cache,
+  mostly API) reproduces, with LFU ahead by 13.2%.
+- **Same trends:** the gain grows with API share and with longer think
+  times, shrinks with a roomy cache or fast replies, and the start rate
+  matters little.
+- **The tag on the engine:** LeCaR3 vs LeCaR ranges from −0.8% to +7.6%. It
+  helps most when history waits long (20 s) or API dominates, and costs a
+  little when replies are fast.
+- **Offline vs engine:** median gap 0.002; 57 of 60 runs within 0.015. The
+  three larger gaps are LFU runs (engine up to 0.032 higher), and no ranking
+  changes.
+- These runs used a teammate's machine; an earlier 4-run spot check on
+  another held-out setting (50% API, 2,730 blocks) agreed with offline within
+  0.003.
 
 ## Limitations
 
 See the root [README](../README.md#5-limitations). The ones that matter most
 here: chat and agent timing is our assumption; the API trace is rebuilt from
-hashes; the stress test is offline apart from one spot check; and the gains
+hashes; the 144-environment stress test is offline (12 environments were
+rerun on the engine on one held-out sample); and the gains
 are large only when the cache is under pressure.
 
 ## Appendix: code and how to run it
@@ -377,8 +411,9 @@ are large only when the cache is under pressure.
 ```
 prepare_task1.py → workload traces → run_task1.py / analyze_task1.py   (Task 1, engine, ~1 h)
                  → mix.py → mixed traces → task2_offline.py             (Task 2, offline, ~25 s)
-                                         → run_task2.py                 (Task 2, engine, ~75 min)
-adaptivity.py                                                           (stress test, offline)
+                                         → run_task2.py                 (Task 2, engine, ~90 min)
+adaptivity.py                                                           (stress test, offline, ~15 min)
+run_adaptivity.py                                                       (stress test, engine, ~4.5 h)
 ```
 
 | File | Role |
@@ -390,7 +425,8 @@ adaptivity.py                                                           (stress 
 | `task2_offline.py` | all 12 policies × all traces × both cache sizes |
 | `run_task2.py` | the finalists on the engine, compared with offline |
 | `adaptivity.py` | stress test: held-out samples × API share × start rate × think time × cache size; also re-checks Milestone 2's timing |
-| `tests/core/block/test_workload_evictor.py` | 24 tests: tag parsing, each policy's eviction order, LeCaR3's learning and ghost lists, tags through the scheduler and the real allocator |
+| `run_adaptivity.py` | 12 of those environments on the engine, with the offline prediction next to each |
+| `tests/core/block/test_workload_evictor.py` | 29 tests: tag parsing, each policy's eviction order, LeCaR3's and LeCaR's learning and ghost lists, tags through the scheduler and the real allocator |
 
 Things to note:
 - **The tag depends on request IDs.** IDs must start with `chat-`, `agent-` or
@@ -427,4 +463,6 @@ python milestone3/task2_offline.py runs/m3-task1 runs/m3-task2   # offline, ~25 
 python milestone3/run_task2.py runs/m3-task2           # 24 engine runs, ~90 min
 python milestone3/adaptivity.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
   data/agentbank data/bailian/qwen_traceB_blksz_16.jsonl runs/m3-adaptivity   # offline, ~15 min
+python milestone3/run_adaptivity.py data/ShareGPT_V3_unfiltered_cleaned_split.json \
+  data/agentbank data/bailian/qwen_traceB_blksz_16.jsonl runs/m3-adaptivity-engine   # 60 engine runs, ~4.5 h
 ```
